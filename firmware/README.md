@@ -19,8 +19,9 @@ Sting Charger is a 10-channel battery charger/monitor controller:
   per-channel enable lines (`EN0`..`EN9`) intended to gate charging on a
   separate board.
 * A USB-C connector (J1) wired to the MCU's native USB pins for power and
-  ISP flashing (see "Flashing" below) - this firmware does not implement a
-  USB device.
+  ISP flashing (see "Flashing" below). A USB-CDC (virtual COM port) driver
+  is available in `lib/usb_cdc/` but not yet wired into `main.c` - see
+  `lib/usb_cdc/README.md`.
 
 ### Status
 
@@ -46,6 +47,9 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
   `MUX.DAT`/`MUX.CS-CK` on PC18/PC19).
 * **UART protocol.** USART3 is initialized (115200 8N1) but nothing is
   sent or parsed yet.
+* **USB-CDC.** `lib/usb_cdc/` (see its README) implements a virtual COM
+  port over J1's native USB pins, but hasn't been run on real hardware or
+  against a host CDC-ACM driver, and isn't called from `main.c` yet.
 * **SW2** (near the USB D+/D- lines, pulled up through R7) does not appear
   to connect to any MCU GPIO on the schematic; its purpose is unclear and
   it is not used by this firmware.
