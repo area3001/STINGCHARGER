@@ -1,7 +1,7 @@
 /* Sting Charger firmware for the WCH CH32X035 MCU.
  *
  * Sting Charger is a 10-channel battery charger/monitor controller board
- * (see ../Hardware/STINGCHARGER_00.pdf, U6 = CH32X035G8U6).
+ * (see ../Hardware/STINGCHARGER_00/OUTPUT/STING CHARGER_00.PDF, U6 = CH32X035G8U6).
  *
  * Hardware overview (from the schematic):
  *   - U2 (CH446Q): a 16x8 analog crosspoint switch used as a 10:1 mux. Each
@@ -17,9 +17,12 @@
  *     (D1); it is not consumed by the MCU.
  *   - 33 WS2812-style RGB LEDs on one chain (LED.DATA, PA7): 3 per battery
  *     channel (CH0..CH9) plus 3 for an overall STATUS group.
- *   - SW1 + T1 + a 470R resistor bank: a push-button-activated "dummy load"
- *     used to sink a test/calibration current (schematic marks this "DUMMY
- *     LOAD?" - purpose and exact load current are not finalized).
+ *   - SW1: the "USER BUTTON" (PA4) that triggers a channel scan - see below.
+ *   - T1 + a 470R resistor bank: a MOSFET-switched "dummy load" (schematic
+ *     marks this "DUMMY LOAD?" - purpose and exact load current are not
+ *     finalized). This firmware just toggles T1's gate (PA3) on/off every
+ *     DUMMY_LOAD_TOGGLE_INTERVAL_S seconds via a TIM3 interrupt, as a fixed
+ *     test/demo pattern - see Dummy_Load_Timer_Init()/TIM3_IRQHandler().
  *   - P2 (battery connector): BAT.CH0..BAT.CH9 + CHG.CONNECT (presence
  *     detect) + GND.
  *   - P3 (program connector): PRG.CONNECT (presence detect), UART.Rx/Tx,
@@ -27,21 +30,30 @@
  *     charging per channel on an external board, exact protocol/polarity
  *     TBD).
  *   - J1: USB-C, wired directly to the MCU's native USB pins (PC16/PC17)
- *     for power (+5V) and to WCH's USB ISP bootloader; this firmware does
- *     not implement a USB device itself (see README "Flashing").
+ *     for power (+5V), to WCH's USB ISP bootloader (see README "Flashing"),
+ *     and now also to a USB-CDC virtual COM port (lib/usb_cdc/) used to
+ *     report battery voltages to a connected host.
+ *
+ * Pressing the user button (SW1/PA4, debounced EXTI4 interrupt) triggers a
+ * one-shot scan of all 10 battery channels: for each channel in turn, the
+ * CH446Q mux is cleared, settled, reconnected to that channel, settled
+ * again, sampled multiple times on the ADC and averaged, then the result is
+ * reported over USB-CDC (if a host is connected) and that channel's 3 LEDs
+ * are set as a little VU meter. See Scan_Channel()/Run_Channel_Scan().
  *
  * This firmware currently implements the plumbing for all of the above
- * (mux channel select, ADC read, per-channel/status LED feedback, the
- * dummy-load button, connector presence detection, and EN0..EN9 as
- * initialized-safe outputs) but does NOT implement charge control logic,
- * since that depends on hardware decisions ("MOSFET?"/"DUMMY LOAD?") the
- * schematic itself leaves open. See README.md for the full pinout and the
- * list of open questions.
+ * (mux channel select, ADC read, per-channel/status LED feedback, USB-CDC
+ * reporting, connector presence detection, and EN0..EN9 as initialized-safe
+ * outputs) but does NOT implement charge control logic, since that depends
+ * on hardware decisions ("MOSFET?"/"DUMMY LOAD?") the schematic itself
+ * leaves open. See README.md for the full pinout and the list of open
+ * questions.
  */
 
 #include <ch32x035.h> /* both X033 and X035 */
 
 #include "debug.h"
+#include "usb_cdc.h"
 
 /* -----------------------------------------------------------------------
  * Pin / peripheral definitions (see README.md for the full pinout table)
@@ -63,11 +75,14 @@
 #define BAT_MON_PIN     GPIO_Pin_0
 #define BAT_MON_CHANNEL ADC_Channel_0
 
-/* Dummy-load test button (SW1) and load MOSFET gate (T1) */
-#define BUTTON_PORT     GPIOA /* PA4 */
-#define BUTTON_PIN      GPIO_Pin_4
-#define DUMMY_LOAD_PORT GPIOA /* PA3 */
-#define DUMMY_LOAD_PIN  GPIO_Pin_3
+/* User button (SW1) and dummy-load MOSFET gate (T1) */
+#define BUTTON_PORT       GPIOA /* PA4 */
+#define BUTTON_PIN        GPIO_Pin_4
+#define BUTTON_EXTI_LINE  EXTI_Line4
+#define BUTTON_EXTI_IRQ   EXTI7_0_IRQn
+#define BUTTON_DEBOUNCE_MS (50) /* held low after a scan finishes before re-arming the button IRQ */
+#define DUMMY_LOAD_PORT   GPIOA /* PA3 */
+#define DUMMY_LOAD_PIN    GPIO_Pin_3
 
 /* Connector presence-detect inputs (externally pulled up to +5V by R1/R2;
  * pulled low by the mating connector when present) */
@@ -94,13 +109,29 @@
 
 #define UART_BAUDRATE (115200)
 
-/* Approximate battery voltage window used to pick a channel LED color.
- * TODO: not calibrated - depends on confirming the ADC reference voltage
- * and the actual cell chemistry/voltage range (see Datasheets/ITEN Battery).
+/* Per-channel voltage scan (triggered by the user button - see
+ * Scan_Channel()): settle time after clearing/making a CH446Q crosspoint,
+ * and how many ADC samples to average per channel. */
+#define MUX_SETTLE_MS       (10)
+#define CHANNEL_SCAN_SAMPLES (16)
+
+/* How often the dummy-load gate (PA3/T1) toggles, driven by TIM3 - see
+ * Dummy_Load_Timer_Init()/TIM3_IRQHandler(). 16-bit ARR at a 1ms tick caps
+ * this at 65 seconds. */
+#define DUMMY_LOAD_TOGGLE_INTERVAL_S (5)
+
+/* Battery voltage window used to pick a channel LED color/VU level: the
+ * ITEN PWY0150S/0250S/1500S cells (Datasheets/ITEN Battery/) all spec a
+ * 1.5-2.7V charge-discharge range. The MCU (and so the ADC and the BAT_MON
+ * buffer op-amp, U3) run off the +2V7 rail (U1, XC6206P272MR), so neither
+ * the battery voltage nor the ADC input ever exceeds that - hence VREF also
+ * being 2700mV, not the 5V USB/VBUS rail.
+ * TODO: not yet verified against real hardware (ADC reference accuracy,
+ * U3's actual gain).
  */
-#define BATTERY_MV_EMPTY (2500)
-#define BATTERY_MV_FULL  (4200)
-#define ADC_VREF_MV      (5000) /* assumes ADC reference = VDD = +5V, unity-gain buffer */
+#define BATTERY_MV_EMPTY (1500)
+#define BATTERY_MV_FULL  (2700)
+#define ADC_VREF_MV      (2700) /* ADC reference = VDD = +2.7V (U1), unity-gain buffer */
 
 typedef struct
 {
@@ -122,7 +153,7 @@ static const struct
     uint16_t pin;
 } channel_enable[NUM_CHANNELS] = {
     {GPIOB, GPIO_Pin_5},  /* EN0 */
-    {GPIOB, GPIO_Pin_6},  /* EN1 (shared with the BOOT pin) */
+    {GPIOB, GPIO_Pin_6},  /* EN1 */
     {GPIOB, GPIO_Pin_7},  /* EN2 */
     {GPIOB, GPIO_Pin_8},  /* EN3 */
     {GPIOB, GPIO_Pin_9},  /* EN4 */
@@ -152,6 +183,10 @@ static const uint8_t channel_to_x[NUM_CHANNELS] = {
 #define MUX_Y_BAT_MON (1) /* CH446Q Y1 = BAT_MON, feeds the buffer op-amp (U3) -> PA0 */
 
 static uint16_t channel_mv[NUM_CHANNELS];
+
+/* Set by EXTI7_0_IRQHandler() on a debounced user-button press; consumed
+ * (and cleared) by the main loop, which then runs the channel scan. */
+static volatile uint8_t g_scan_requested = 0;
 
 /* -----------------------------------------------------------------------
  * WS2812 LED driver (SPI1 + DMA, PA7)
@@ -251,14 +286,49 @@ static void w2812_sync(void)
     DMA_Cmd(SPI1_DMA_TX_CH, ENABLE);
 }
 
-static void Set_Channel_Color(uint8_t channel, uint8_t r, uint8_t g, uint8_t b)
+static ws2812b_color_t Channel_Color_For_mV(uint16_t mv)
 {
+    if (mv < BATTERY_MV_EMPTY)
+    {
+        return (ws2812b_color_t){.g = 0x00, .r = 0x40, .b = 0x00}; /* red: low/empty */
+    }
+    if (mv < BATTERY_MV_FULL)
+    {
+        return (ws2812b_color_t){.g = 0x40, .r = 0x40, .b = 0x00}; /* yellow: charging */
+    }
+    return (ws2812b_color_t){.g = 0x40, .r = 0x00, .b = 0x00}; /* green: full */
+}
+
+/* How many of a channel's LEDS_PER_GROUP LEDs to light for a given voltage,
+ * linearly between BATTERY_MV_EMPTY (0 lit) and BATTERY_MV_FULL (all lit). */
+static uint8_t Vu_Level_For_mV(uint16_t mv)
+{
+    if (mv <= BATTERY_MV_EMPTY)
+    {
+        return 0;
+    }
+    if (mv >= BATTERY_MV_FULL)
+    {
+        return LEDS_PER_GROUP;
+    }
+
+    uint32_t range = BATTERY_MV_FULL - BATTERY_MV_EMPTY;
+    uint32_t frac = (uint32_t)(mv - BATTERY_MV_EMPTY);
+    return (uint8_t)(((frac * LEDS_PER_GROUP) + (range / 2)) / range); /* rounded */
+}
+
+/* Lights channel's LEDs as a VU meter: 0..LEDS_PER_GROUP of them, colored
+ * per Channel_Color_For_mV(), proportional to how full mv is between
+ * BATTERY_MV_EMPTY and BATTERY_MV_FULL; the rest are turned off. */
+static void Set_Channel_VU_Meter(uint8_t channel, uint16_t mv)
+{
+    ws2812b_color_t color = Channel_Color_For_mV(mv);
+    uint8_t level = Vu_Level_For_mV(mv);
+
     for (int i = 0; i < LEDS_PER_GROUP; i++)
     {
         int idx = (channel * LEDS_PER_GROUP) + i;
-        leds[idx].r = r;
-        leds[idx].g = g;
-        leds[idx].b = b;
+        leds[idx] = (i < level) ? color : (ws2812b_color_t){0};
     }
 }
 
@@ -344,13 +414,6 @@ static void Mux_Write(uint8_t x, uint8_t y, uint8_t on)
     GPIO_WriteBit(MUX_STB_PORT, MUX_STB_PIN, Bit_RESET);
 }
 
-/* Select battery channel 0-9 onto BAT_MON (Y1), disconnecting all others. */
-static void Mux_Select_Channel(uint8_t channel)
-{
-    Mux_Reset();
-    Mux_Write(channel_to_x[channel], MUX_Y_BAT_MON, 1);
-}
-
 /* -----------------------------------------------------------------------
  * Battery-monitor ADC (single channel, PA0)
  * -----------------------------------------------------------------------
@@ -392,10 +455,18 @@ static uint16_t Bat_Mon_Read_Raw(void)
     return ADC_GetConversionValue(ADC1);
 }
 
-static uint16_t Bat_Mon_Read_mV(void)
+/* Averages `samples` back-to-back single-shot reads of the currently
+ * mux-selected channel and converts the result to millivolts. */
+static uint16_t Bat_Mon_Read_mV_Averaged(uint8_t samples)
 {
-    uint32_t raw = Bat_Mon_Read_Raw();
-    return (uint16_t)((raw * ADC_VREF_MV) / 4095);
+    uint32_t sum = 0;
+
+    for (uint8_t i = 0; i < samples; i++)
+    {
+        sum += Bat_Mon_Read_Raw();
+    }
+
+    return (uint16_t)(((sum / samples) * ADC_VREF_MV) / 4095);
 }
 
 /* -----------------------------------------------------------------------
@@ -409,12 +480,14 @@ static void Digital_IO_Init(void)
 
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOB | RCC_APB2Periph_GPIOC, ENABLE);
 
-    /* SW1 dummy-load button: externally pulled up (R12), active low */
+    /* SW1 user button: externally pulled up (R12), active low. EXTI/IRQ
+     * setup for it is separate - see Button_EXTI_Init(). */
     GPIO_InitStructure.GPIO_Pin = BUTTON_PIN;
     GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IPU;
     GPIO_Init(BUTTON_PORT, &GPIO_InitStructure);
 
-    /* T1 dummy-load MOSFET gate: default off */
+    /* T1 dummy-load MOSFET gate: default off, toggled on a timer - see
+     * Dummy_Load_Timer_Init(). */
     GPIO_InitStructure.GPIO_Pin = DUMMY_LOAD_PIN;
     GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
@@ -441,9 +514,47 @@ static void Digital_IO_Init(void)
     }
 }
 
-static uint8_t Button_Pressed(void)
+/* TIM3, free-running at a 1ms tick, periodic update interrupt every
+ * DUMMY_LOAD_TOGGLE_INTERVAL_S seconds - see TIM3_IRQHandler(), which
+ * toggles the dummy-load gate (PA3) on every such interrupt. */
+static void Dummy_Load_Timer_Init(void)
 {
-    return GPIO_ReadInputDataBit(BUTTON_PORT, BUTTON_PIN) == Bit_RESET;
+    TIM_TimeBaseInitTypeDef TIM_TimeBaseInitStructure = {0};
+
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM3, ENABLE);
+
+    /* Prescale the timer clock (= SystemCoreClock, APB1 prescaler is 1 -
+     * see system_ch32x035.c) down to a 1kHz/1ms tick, then count
+     * DUMMY_LOAD_TOGGLE_INTERVAL_S worth of ms into the (16-bit) ARR. */
+    TIM_TimeBaseInitStructure.TIM_Prescaler = (uint16_t)((SystemCoreClock / 1000) - 1);
+    TIM_TimeBaseInitStructure.TIM_CounterMode = TIM_CounterMode_Up;
+    TIM_TimeBaseInitStructure.TIM_Period = (uint16_t)((DUMMY_LOAD_TOGGLE_INTERVAL_S * 1000) - 1);
+    TIM_TimeBaseInitStructure.TIM_ClockDivision = TIM_CKD_DIV1;
+    TIM_TimeBaseInit(TIM3, &TIM_TimeBaseInitStructure);
+
+    TIM_ClearITPendingBit(TIM3, TIM_IT_Update);
+    TIM_ITConfig(TIM3, TIM_IT_Update, ENABLE);
+    NVIC_EnableIRQ(TIM3_IRQn);
+
+    TIM_Cmd(TIM3, ENABLE);
+}
+
+/* Falling-edge interrupt on the user button (PA4 -> EXTI Line 4), used to
+ * trigger a channel scan - see EXTI7_0_IRQHandler() and g_scan_requested. */
+static void Button_EXTI_Init(void)
+{
+    EXTI_InitTypeDef EXTI_InitStructure = {0};
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_AFIO, ENABLE);
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOA, GPIO_PinSource4);
+
+    EXTI_InitStructure.EXTI_Line = BUTTON_EXTI_LINE;
+    EXTI_InitStructure.EXTI_Mode = EXTI_Mode_Interrupt;
+    EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Falling;
+    EXTI_InitStructure.EXTI_LineCmd = ENABLE;
+    EXTI_Init(&EXTI_InitStructure);
+
+    NVIC_EnableIRQ(BUTTON_EXTI_IRQ);
 }
 
 static uint8_t Prg_Connected(void)
@@ -486,22 +597,106 @@ static void USART3_Init(uint32_t baudrate)
 }
 
 /* -----------------------------------------------------------------------
- * Main
+ * Channel scan: triggered by the user button (see Button_EXTI_Init() and
+ * g_scan_requested). Steps mirror the per-channel state machine below.
  * -----------------------------------------------------------------------
  */
 
-static ws2812b_color_t Channel_Color_For_mV(uint16_t mv)
+typedef enum
 {
-    if (mv < BATTERY_MV_EMPTY)
+    SCAN_STATE_MUX_DISABLE = 0,   /* 1. disable all CH446Q outputs */
+    SCAN_STATE_SETTLE_DISABLE,    /* 2. wait MUX_SETTLE_MS */
+    SCAN_STATE_MUX_CONNECT,       /* 3+4. connect BAT.CH<n> -> BAT_MON and enable it */
+    SCAN_STATE_SETTLE_CONNECT,    /* 5. wait MUX_SETTLE_MS to let it settle */
+    SCAN_STATE_SAMPLE,            /* 6+7. average multiple ADC reads */
+    SCAN_STATE_REPORT,            /* 8. report over USB-CDC + update the VU meter */
+    SCAN_STATE_DONE,
+} scan_state_t;
+
+/* Measures one battery channel end-to-end and reports it - see the
+ * scan_state_t states above (steps 1-8 of README.md's channel-scan
+ * procedure). Step 9 (move to the next channel) is Run_Channel_Scan()'s
+ * loop below. Every state here is a single, short, blocking operation, same
+ * as the rest of this file's mux/ADC/LED helpers - there's no background
+ * timer to make the MUX_SETTLE_MS waits non-blocking. */
+static void Scan_Channel(uint8_t channel)
+{
+    scan_state_t state = SCAN_STATE_MUX_DISABLE;
+    uint16_t mv = 0;
+
+    while (state != SCAN_STATE_DONE)
     {
-        return (ws2812b_color_t){.g = 0x00, .r = 0x40, .b = 0x00}; /* red: low/empty */
+        switch (state)
+        {
+        case SCAN_STATE_MUX_DISABLE:
+            Mux_Reset(); /* clears every CH446Q crosspoint */
+            state = SCAN_STATE_SETTLE_DISABLE;
+            break;
+
+        case SCAN_STATE_SETTLE_DISABLE:
+            Delay_Ms(MUX_SETTLE_MS);
+            state = SCAN_STATE_MUX_CONNECT;
+            break;
+
+        case SCAN_STATE_MUX_CONNECT:
+            /* The CH446Q has no separate global output-enable: its STB
+             * pulse both programs and enables the new crosspoint in the
+             * same operation, so "configure" and "enable" collapse into
+             * this one Mux_Write() call. */
+            Mux_Write(channel_to_x[channel], MUX_Y_BAT_MON, 1);
+            state = SCAN_STATE_SETTLE_CONNECT;
+            break;
+
+        case SCAN_STATE_SETTLE_CONNECT:
+            Delay_Ms(MUX_SETTLE_MS);
+            state = SCAN_STATE_SAMPLE;
+            break;
+
+        case SCAN_STATE_SAMPLE:
+            mv = Bat_Mon_Read_mV_Averaged(CHANNEL_SCAN_SAMPLES);
+            state = SCAN_STATE_REPORT;
+            break;
+
+        case SCAN_STATE_REPORT:
+            channel_mv[channel] = mv;
+            Set_Channel_VU_Meter(channel, mv);
+            w2812_sync();
+
+            if (USB_CDC_IsOpen())
+            {
+                char line[32];
+                int len = snprintf(line, sizeof(line), "CH%u %u mV\r\n", (unsigned)channel, (unsigned)mv);
+                if (len > 0)
+                {
+                    USB_CDC_Write((uint8_t *)line, (uint16_t)len);
+                }
+            }
+            USB_CDC_Poll(); /* flush this channel's report before moving on */
+
+            PRINT("CH%u: %u mV\r\n", (unsigned)channel, (unsigned)mv);
+            state = SCAN_STATE_DONE;
+            break;
+
+        case SCAN_STATE_DONE:
+        default:
+            break;
+        }
     }
-    if (mv < BATTERY_MV_FULL)
-    {
-        return (ws2812b_color_t){.g = 0x40, .r = 0x40, .b = 0x00}; /* yellow: charging */
-    }
-    return (ws2812b_color_t){.g = 0x40, .r = 0x00, .b = 0x00}; /* green: full */
 }
+
+/* 9. Sweep every channel in turn. */
+static void Run_Channel_Scan(void)
+{
+    for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++)
+    {
+        Scan_Channel(channel);
+    }
+}
+
+/* -----------------------------------------------------------------------
+ * Main
+ * -----------------------------------------------------------------------
+ */
 
 int main(void)
 {
@@ -521,8 +716,11 @@ int main(void)
     USART_Printf_Init(UART_BAUDRATE); /* debug PRINT() output; PB0/UART4 in the "debug" env, see debug.h's DEBUG define */
     USART3_Init(UART_BAUDRATE);
     Digital_IO_Init();
+    Dummy_Load_Timer_Init();
+    Button_EXTI_Init();
     Mux_GPIO_Init();
     Bat_Mon_ADC_Init();
+    USB_CDC_Init();
 
     SPI_1Lines_HalfDuplex_Init();
     SPI1_DMA_Init();
@@ -538,24 +736,19 @@ int main(void)
 
     while (1)
     {
-        for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++)
-        {
-            Mux_Select_Channel(channel);
-            Delay_Us(50); /* let the mux + buffer amp settle before sampling */
+        USB_CDC_Poll();
 
-            channel_mv[channel] = Bat_Mon_Read_mV();
-
-            ws2812b_color_t color = Channel_Color_For_mV(channel_mv[channel]);
-            Set_Channel_Color(channel, color.r, color.g, color.b);
-        }
-
-        if (Button_Pressed())
+        if (g_scan_requested)
         {
-            GPIO_WriteBit(DUMMY_LOAD_PORT, DUMMY_LOAD_PIN, Bit_SET);
-        }
-        else
-        {
-            GPIO_WriteBit(DUMMY_LOAD_PORT, DUMMY_LOAD_PIN, Bit_RESET);
+            g_scan_requested = 0;
+            Run_Channel_Scan();
+
+            /* Re-arm the button IRQ: by now the scan (tens of ms per
+             * channel) plus this guard delay have long outlasted any
+             * contact bounce from the press that triggered it. */
+            Delay_Ms(BUTTON_DEBOUNCE_MS);
+            EXTI_ClearITPendingBit(BUTTON_EXTI_LINE);
+            NVIC_EnableIRQ(BUTTON_EXTI_IRQ);
         }
 
         if (Chg_Connected())
@@ -580,6 +773,34 @@ int main(void)
  * Interrupt handlers
  * -----------------------------------------------------------------------
  */
+
+/* USER BUTTON (SW1/PA4, EXTI Line 4). Debounced by masking this IRQ (see
+ * NVIC_DisableIRQ() below) until the main loop has finished the scan it
+ * requests and re-arms it (see BUTTON_DEBOUNCE_MS in main()) - so any
+ * further edges from contact bounce on the same press are simply ignored,
+ * rather than needing a separate bounce timer. */
+void EXTI7_0_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+void EXTI7_0_IRQHandler(void)
+{
+    if (EXTI_GetITStatus(BUTTON_EXTI_LINE) != RESET)
+    {
+        EXTI_ClearITPendingBit(BUTTON_EXTI_LINE);
+        NVIC_DisableIRQ(BUTTON_EXTI_IRQ); /* re-enabled by the main loop once the scan is done */
+        g_scan_requested = 1;
+    }
+}
+
+/* Dummy-load toggle (TIM3 update, every DUMMY_LOAD_TOGGLE_INTERVAL_S). */
+void TIM3_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+void TIM3_IRQHandler(void)
+{
+    if (TIM_GetITStatus(TIM3, TIM_IT_Update) != RESET)
+    {
+        TIM_ClearITPendingBit(TIM3, TIM_IT_Update);
+        GPIO_WriteBit(DUMMY_LOAD_PORT, DUMMY_LOAD_PIN,
+                      GPIO_ReadOutputDataBit(DUMMY_LOAD_PORT, DUMMY_LOAD_PIN) ? Bit_RESET : Bit_SET);
+    }
+}
 
 void NMI_Handler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
 void NMI_Handler(void)

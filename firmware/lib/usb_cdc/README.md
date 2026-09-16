@@ -2,33 +2,57 @@
 
 A USB-CDC (virtual COM port) driver for the CH32X035's native USB FS device
 (J1, PC16/PC17 - already wired for this on Sting Charger, see
-`../README.md`). Adapted from WCH's `SimulateCDC` example (see
-`~/development/personal/fri3d/ch32x035/EVT/EXAM/USB/USBFS/DEVICE/SimulateCDC/`),
-but reworked so it isn't a USB-to-real-UART bridge: the application reads
-and writes the CDC port's data directly through ring buffers, instead of
-those bytes being shuttled to/from a physical USART.
+`../README.md`). Adapted from
+[jobitjoseph/CH32X035_USBSerial](https://github.com/jobitjoseph/CH32X035_USBSerial)
+(an Arduino library), reworked to plain C with a non-blocking, ring-buffered
+API instead of that library's blocking, one-byte-at-a-time `Stream`
+interface - see "How it differs" below.
 
 **Not yet run on real hardware or tested against a host CDC-ACM driver** -
-this was hand-adapted from the vendor example and the CH32X035 USB SFR/ISR
-mechanics documented in it, not verified end-to-end. Try it with a logic
+this was hand-adapted from the reference and the CH32X035 USB SFR/ISR
+mechanics it documents, not verified end-to-end. Try it with a logic
 analyzer or at least a serial terminal before relying on it.
 
 ## Files
 
-- `usbfs_device.c`/`.h` - the generic USB device engine: enumeration,
-  control-transfer/descriptor state machine, endpoint data-up helper. This
-  half is class-agnostic (no CDC knowledge) and is where WCH's own SFR-level
-  logic (endpoint DMA buffer offsets, toggle bits, etc.) was kept as close
-  to the original as possible, since that's the part most sensitive to
-  subtle mistakes.
+- `usbfs_device.c`/`.h` - the generic USB device engine: enumeration and
+  the EP0 control-transfer state machine for a single-configuration,
+  3-physical-endpoint device. Class-agnostic (no CDC knowledge); dispatches
+  bulk/class events to hooks implemented in `usb_cdc.c`.
 - `usb_cdc.c`/`.h` - the CDC data plane: ring buffers plus the public
-  `USB_CDC_Init/Poll/Write/Read/Available/IsOpen()` API. This is the part
-  that replaces WCH's UART-bridging `UART.c` - see "How it differs" below.
-- `usb_cdc_desc.c`/`.h` - USB descriptors: one CDC-ACM interface pair
-  (Communications + Data), VID/PID `0x1A86`/`0xFE0C` (WCH's own generic demo
-  IDs, also used by the example this is based on - fine for prototyping,
-  but get your own PID before shipping this as a real product), strings
-  branded "Sting Charger".
+  `USB_CDC_Init/Poll/Write/Read/Available/IsOpen()` API.
+- `usb_cdc_desc.c`/`.h` - USB descriptors: an Interface Association
+  Descriptor grouping one CDC-ACM Communications + Data interface pair,
+  VID/PID `0x16C0`/`0x27DD` (see "VID/PID" below), strings branded
+  "Sting Charger". The serial number string is unique per chip - see
+  "Per-chip serial number".
+
+## Endpoint layout
+
+Only 3 physical endpoints, matching the reference this is adapted from
+(WCH's own official `SimulateCDC` example - which this driver was
+originally based on, before this rebase - uses 4):
+
+- **EP0** (control, 64 bytes): enumeration and the CDC class requests
+  (`SET`/`GET_LINE_CODING`, `SET_CONTROL_LINE_STATE`).
+- **EP1** (interrupt IN, 8 bytes): required to exist by the CDC-ACM
+  Communications interface descriptor, but this driver never sends
+  notifications on it (same as the reference).
+- **EP2** (bulk, 64 bytes each way, *same endpoint number for both
+  directions*): host->device (OUT) and device->host (IN) share one 128-byte
+  hardware buffer - bytes `[0..63]` for OUT, `[64..127]` for IN (the
+  `UEP2_3_MOD` "1 1 0" buffer mode documented in `ch32x035_usb.h`, right
+  next to `USBFS_UEP2_RX_EN`/`USBFS_UEP2_TX_EN`). Enabling
+  `USBFS_UEP_T_AUTO_TOG` lets the hardware track the DATA0/1 toggle bit for
+  both directions on its own, instead of the ISR flipping `UEP_T_TOG` by
+  hand on every completed transfer (which the earlier, WCH-`SimulateCDC`-
+  based revision of this driver had to do for its EP1/EP3).
+
+Standard control requests beyond `GET_DESCRIPTOR`/`SET_ADDRESS`/
+`GET`+`SET_CONFIGURATION`/`GET_STATUS` (i.e. `GET`/`SET_INTERFACE`,
+`{GET,SET,CLEAR}_FEATURE`) aren't handled and get STALLed, matching the
+reference - fine for a single-configuration, single-altsetting device that
+doesn't support remote wakeup or endpoint halt/unhalt, which is all this is.
 
 ## Usage
 
@@ -58,35 +82,54 @@ int main(void)
 or isn't connected at all: check `USB_CDC_IsOpen()` first if that matters),
 and `Read()` copies out whatever's already arrived.
 
-## How it differs from WCH's SimulateCDC example
+## How it differs from jobitjoseph/CH32X035_USBSerial
 
-WCH's example bridges the CDC port to a real USART2 (PA2/PA3) via DMA, with
-a 100us timer (TIM3) deciding when to flush a short/partial UART receive up
-to USB. This driver has no physical UART to bridge to, so:
+- **Non-blocking, ring-buffered API**, not `Stream`-style blocking
+  single-byte I/O. The reference's `CDC_write()` busy-waits on the previous
+  byte's transfer finishing and flushes (sends a USB packet!) after every
+  single byte - fine for an Arduino sketch calling `Serial.print()`
+  occasionally, but unworkable for this project's main loop, which also
+  has to service the battery mux/ADC/LEDs and can't stall waiting on a USB
+  host. `USB_CDC_Write()` just appends to a 1KB software ring; `USB_CDC_Poll()`
+  (called once per main-loop iteration, alongside everything else) drains
+  it into the hardware endpoint in up-to-64-byte chunks. Likewise, the
+  reference's `CDC_read()` busy-waits until a byte arrives; `USB_CDC_Read()`
+  copies out whatever's already queued and returns immediately, 0 if
+  nothing has arrived yet.
+- **C, not C++/Arduino.** The reference is an Arduino library
+  (`Stream`-derived `USBSerialCH32` class in `CH32X035_USBSerial.cpp`) built
+  on top of internal C driver files; this project only took the internal
+  C driver's approach (the actual register-level engine), not the Arduino
+  wrapper, since this firmware isn't Arduino-based.
+- **VID/PID kept as-is from the reference**: `0x16C0`/`0x27DD`, the VOTI
+  (obdev.at) shared ID space reserved for open-source hobbyist projects
+  (the same convention V-USB and many other projects use) - a more
+  appropriate choice for a small non-commercial project than squatting on
+  a real vendor's own demo ID (which the earlier WCH-`SimulateCDC`-based
+  revision of this driver did, using WCH's `0x1A86`/`0xFE0C`). Get your own
+  USB-IF VID before shipping this as a real product either way.
+- **Per-chip serial number kept as-is** - see below; the technique and
+  register addresses are identical between this reference and `dj_2026`'s
+  USB-MIDI firmware (`~/development/personal/fri3d/dj_2026/Firmware/lib/CH32X035_USB_MIDI/`),
+  which is where this driver's serial-number generation was first ported
+  from, before this rebase.
 
-- **Host -> device (endpoint 2, bulk OUT)** still uses WCH's "point the
-  endpoint's DMA straight at a ring buffer" trick (`USB_CDC_RxRing` in
-  `usb_cdc.c`), so received packets land with zero extra copying - only
-  `USB_CDC_Read()` copies (out, to the caller's buffer). The `Uart.Tx_*`
-  bookkeeping in the original became `rx.*` here, renamed for the direction
-  this driver actually moves data (the original named it "Tx" for "to be
-  transmitted out the UART").
-- **Device -> host (endpoint 3, bulk IN)** is a plain byte circular buffer,
-  not a "packet slot" ring - since `USB_CDC_Write()` is a normal synchronous
-  producer (unlike an async UART peripheral), there's no need for the
-  original's `Tx_PackLen[]`/DMA-position-polling machinery.
-- **No TIM3, no receive timeout.** The original needed a timer because it
-  couldn't know when a UART "message" was complete versus still trickling
-  in. Here, the application defines the boundary itself (each
-  `USB_CDC_Write()` call), so a short final chunk can be sent immediately;
-  the trailing zero-length packet (needed to terminate a transfer that's an
-  exact multiple of 64 bytes) is queued reactively in `USB_CDC_Poll()`
-  instead of after a timeout.
-- **CDC line coding (baud/stop/parity) is accepted but inert** - same as
-  the original's spirit, `CDC_SET_LINE_CODING` is stored just so
-  `CDC_GET_LINE_CODING` can echo it back; there's no real UART to
-  reconfigure. `CDC_SET_LINE_CTLSTE` (DTR/RTS) is a no-op, also matching
-  the original.
+## Per-chip serial number
+
+`MySerNumInfo` is generated at `USB_CDC_Init()` time (by
+`USB_CDC_GenerateSerialDescriptor()` in `usb_cdc_desc.c`), not a compile-time
+constant like the other strings: it's `"SC"` followed by the CH32X035's
+96-bit factory-programmed unique ID (`ESIG_UNIID1..3`, at fixed addresses
+`0x1FFFF7E8`/`EC`/`F0` - not exposed by the SDK's own headers, hence defined
+directly in `usb_cdc_desc.c`) written out as 24 hex characters, e.g.
+`SC1A2B3C4D...`. It matters because without a per-chip serial, a host that
+sees two Sting Chargers enumerate with the same VID/PID/serial can get
+confused about which port is which (Windows in particular keys COM port
+assignment off this).
+
+Must run before `USBFS_Device_Init()` enables the D+ pull-up (i.e. before
+the host can start enumerating and ask for this string) - `USBFS_Device_Init()`
+already does this in the right order, so nothing else to wire up.
 
 ## Integrating
 

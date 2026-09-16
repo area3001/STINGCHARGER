@@ -2,7 +2,7 @@
 
 This firmware runs on the [CH32X035](https://www.wch-ic.com/products/CH32X035.html) MCU
 (U6, CH32X035G8U6) of the Sting Charger board. See
-[../Hardware/STINGCHARGER_00.pdf](../Hardware/STINGCHARGER_00.pdf) for the full schematic
+[../Hardware/STINGCHARGER_00/OUTPUT/STING CHARGER_00.PDF](<../Hardware/STINGCHARGER_00/OUTPUT/STING CHARGER_00.PDF>) for the full schematic
 (Rev. 00).
 
 Sting Charger is a 10-channel battery charger/monitor controller:
@@ -13,15 +13,19 @@ Sting Charger is a 10-channel battery charger/monitor controller:
   MCU can read each channel's voltage one at a time.
 * 33 WS2812-style RGB LEDs on one chain (`LED.DATA`, `PA7`): 3 per battery
   channel plus 3 for an overall status indicator.
-* A push-button-activated "dummy load" (SW1 / T1 / a 470R resistor bank)
-  for test/calibration purposes.
+* A user button (SW1, `PA4`) that triggers a scan of all 10 channels on
+  each press - see "Channel scan" below.
+* T1 + a 470R resistor bank: a MOSFET-switched "dummy load" for
+  test/calibration purposes, toggled on/off every
+  `DUMMY_LOAD_TOGGLE_INTERVAL_S` seconds by a TIM3 timer interrupt (see
+  "Status" - what should actually drive it is still open).
 * A program connector (P3) carrying UART, a presence-detect pin, and 10
   per-channel enable lines (`EN0`..`EN9`) intended to gate charging on a
   separate board.
-* A USB-C connector (J1) wired to the MCU's native USB pins for power and
-  ISP flashing (see "Flashing" below). A USB-CDC (virtual COM port) driver
-  is available in `lib/usb_cdc/` but not yet wired into `main.c` - see
-  `lib/usb_cdc/README.md`.
+* A USB-C connector (J1) wired to the MCU's native USB pins for power, ISP
+  flashing (see "Flashing" below), and a USB-CDC (virtual COM port) driver
+  (`lib/usb_cdc/`) used to report channel-scan results to a connected host -
+  see `lib/usb_cdc/README.md`.
 
 ### Status
 
@@ -32,11 +36,19 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
 * **Charge control logic.** `EN0`..`EN9` are only ever initialized low
   (disabled) at boot. What should drive them (which channels to charge,
   in what order, for how long) is not implemented.
-* **Battery voltage calibration.** `Bat_Mon_Read_mV()` assumes the ADC
-  reference equals `VDD` (+5V) and that the buffer op-amp (U3) is unity
-  gain, neither of which has been verified against real hardware. The
-  red/yellow/green LED thresholds in `Channel_Color_For_mV()` are
-  placeholders.
+* **Dummy load.** `PA3`/`DUMMY.LOAD` (T1's gate) is toggled unconditionally
+  every `DUMMY_LOAD_TOGGLE_INTERVAL_S` seconds by `TIM3_IRQHandler()` - this
+  is just a fixed test/demo toggle, not real load control; what should
+  actually trigger it (and for how long) is still undefined (schematic
+  marks this "DUMMY LOAD?").
+* **Battery voltage calibration.** `Bat_Mon_Read_mV_Averaged()` assumes the
+  ADC reference equals `VDD` (+2.7V, from U1) and that the buffer op-amp
+  (U3) is unity gain, neither of which has been verified against real
+  hardware. `BATTERY_MV_EMPTY`/`BATTERY_MV_FULL` (used by the
+  red/yellow/green LED thresholds in `Channel_Color_For_mV()` and the VU
+  meter's `Vu_Level_For_mV()`) are set to the 1.5-2.7V charge-discharge
+  range common to all three ITEN cells in `Datasheets/ITEN Battery/`, but
+  not otherwise tuned/verified.
 * **CH446Q serial protocol.** `Mux_Write()` shifts out address + data bits
   in the conventional order for this class of crosspoint switch (X3..X0,
   Y2..Y0, then a data bit, MSB first, latched by a STB pulse), but this has
@@ -47,9 +59,15 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
   `MUX.DAT`/`MUX.CS-CK` on PC18/PC19).
 * **UART protocol.** USART3 is initialized (115200 8N1) but nothing is
   sent or parsed yet.
+* **Channel scan blocks the main loop.** The ~200ms button-triggered scan
+  (see "Channel scan") uses the same blocking `Delay_Ms()`/`Delay_Us()` as
+  the rest of this firmware; there's no background timer to make it
+  non-blocking, so nothing else (status LEDs, USB-CDC RX, a second button
+  press) is serviced mid-scan.
 * **USB-CDC.** `lib/usb_cdc/` (see its README) implements a virtual COM
-  port over J1's native USB pins, but hasn't been run on real hardware or
-  against a host CDC-ACM driver, and isn't called from `main.c` yet.
+  port over J1's native USB pins and is now wired into `main.c` (used to
+  report channel-scan results - see "Channel scan"), but still hasn't been
+  run on real hardware or against a host CDC-ACM driver.
 * **SW2** (near the USB D+/D- lines, pulled up through R7) does not appear
   to connect to any MCU GPIO on the schematic; its purpose is unclear and
   it is not used by this firmware.
@@ -61,22 +79,23 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
 | PA0 | `BAT_MON_BUFFER` | ADC input, buffered mux output |
 | PA1 | `MUX.RST` | CH446Q reset |
 | PA2 | `MUX.STB` | CH446Q strobe/latch |
-| PA3 | `DUMMY.LOAD` | Dummy-load MOSFET (T1) gate, output |
-| PA4 | `BUTTON` | Dummy-load test button (SW1), active low |
+| PA3 | `DUMMY.LOAD` | Dummy-load MOSFET (T1) gate, output; toggled every `DUMMY_LOAD_TOGGLE_INTERVAL_S`s by TIM3 |
+| PA4 | `BUTTON` | User button (SW1), active low; debounced EXTI4 interrupt triggers a channel scan (see "Channel scan") |
 | PA5, PA6 | - | Unused |
 | PA7 | `LED.DATA` | WS2812 chain (SPI1 MOSI + DMA) |
-| PB0 | - | Debug `PRINT()` output (USART4 TX, `debug` env only) - not on the schematic, TX-only |
+| PB0 | `DEBUG.TX` | Debug `PRINT()` output (USART4 TX, `debug` env only), TX-only, broken out to 2-pin debug header P4 (`DEBUG.TX`/GND) |
 | PB3 | `UART.Rx` (USART3 TX) | To program connector P3 |
 | PB4 | `UART.Tx` (USART3 RX) | To program connector P3 |
 | PB5..PB12, PC14, PC15 | `EN0`..`EN9` | Per-channel enable, to program connector P3 |
 | PC0 | `PRG.CONNECT` | Program connector presence detect, active low |
 | PC3 | `CHG.CONNECT` | Battery connector presence detect, active low |
-| PC16/PC17 | `USB.D_n`/`USB.D_p` | Native USB, connector J1 (power + ISP only) |
+| PC16/PC17 | `USB.D_n`/`USB.D_p` | Native USB, connector J1 (power + ISP only); `PC17` doubles as the CH32X035's `BOOT` strap pin |
 | PC18 | `MUX.DAT` | CH446Q serial data (frees the DIO debug pin) |
 | PC19 | `MUX.CS/CK` | CH446Q serial clock (frees the DCK debug pin) |
 
-Note: `PB6` doubles as the CH32X035's `BOOT` pin and is used here as `EN1`;
-this only matters at reset/power-up (see "Flashing").
+Note: per the CH32X035 datasheet, `PC17` (the USB `D_p` line, J1) is the
+`BOOT` strap pin, not `PB6` - this only matters at reset/power-up (see
+"Flashing"). `PB6` is a plain GPIO here, used as `EN1`.
 
 ### CH446Q channel mapping
 
@@ -99,6 +118,38 @@ The 10 battery channels are wired to the CH446Q's X inputs in this order
 The mux's `Y1` output is `BAT_MON`; `Y7` (`EXT_MON`) is broken out to a
 2-pin test header (P1) but not used by this firmware.
 
+### Channel scan
+
+Pressing the user button (SW1/`PA4`) triggers a one-shot scan of all 10
+battery channels, implemented as an explicit state machine in
+`Scan_Channel()`/`Run_Channel_Scan()` (`src/main.c`). The button press is
+caught in `EXTI7_0_IRQHandler()` (falling edge on `PA4`'s EXTI line);
+debouncing works by masking that IRQ as soon as it fires and only
+re-arming it once the scan has finished and a `BUTTON_DEBOUNCE_MS` (50ms)
+guard delay has passed in the main loop, which by then has long outlasted
+any contact bounce.
+
+For each of the 10 channels, in order:
+
+1. Disable every CH446Q crosspoint (`Mux_Reset()`).
+2. Wait `MUX_SETTLE_MS` (10ms, `#define`d in `main.c`).
+3. Connect that channel to `BAT_MON` (`Mux_Write()`) - the CH446Q has no
+   separate global output-enable, so its `STB` latch pulse both configures
+   *and* enables the new crosspoint in the same call.
+4. Wait `MUX_SETTLE_MS` again to let the connection settle.
+5. Take `CHANNEL_SCAN_SAMPLES` (16) back-to-back ADC readings and average
+   them (`Bat_Mon_Read_mV_Averaged()`).
+6. Report the result: if a USB host is connected (`USB_CDC_IsOpen()`), write
+   a `CH<n> <mV> mV\r\n` line over USB-CDC; set that channel's 3 LEDs as a
+   VU meter (`Set_Channel_VU_Meter()` - 0..3 of them lit, proportional to
+   how full the reading is between `BATTERY_MV_EMPTY` and
+   `BATTERY_MV_FULL`, colored red/yellow/green same as before).
+
+The whole scan (10 channels x ~20ms of settling + sampling each) blocks the
+main loop for roughly 200ms, same as every other mux/ADC/LED operation in
+this firmware - there's no background timer to make the `MUX_SETTLE_MS`
+waits non-blocking (see "Status").
+
 ## Building
 
 Use [platformio](https://platformio.org) to build this project. You should install the
@@ -113,8 +164,9 @@ pio run
 
 The easiest way to flash Sting Charger is using the USB-C port and a tool like
 [wchisp](https://github.com/ch32-rs/wchisp). First, disconnect the USB cable. While holding
-`PB6`/`BOOT` low (there is no dedicated boot button on this board per the schematic - short it
-to GND, e.g. on the program connector), reconnect the USB cable. Then run:
+`PC17`/`BOOT` low (this is J1's USB `D+` line - there is no dedicated boot button or test point
+broken out on this board per the schematic, so this means shorting `D+` to GND directly at the
+USB-C connector), reconnect the USB cable. Then run:
 
 ```
 wchisp flash <path to the firmware.bin file>
