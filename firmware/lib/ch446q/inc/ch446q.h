@@ -1,0 +1,42 @@
+#ifndef __CH446Q_H
+#define __CH446Q_H
+
+#include <ch32x035.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* CH446Q analog crosspoint mux driver. Shifts an 8-bit address+data word
+ * out over MUX.DAT/MUX.CS-CK, then pulses MUX.STB to latch it. MUX.RST/
+ * MUX.STB (PA1/PA2) are always plain GPIOs, configured by Ch446q_Init()
+ * and driven by it and Ch446q_Write()/Ch446q_Reset().
+ *
+ * ch446q.c implements this one of two ways, chosen at compile time with
+ * the CH446Q_BITBANG build flag (see platformio.ini) via inline
+ * #if defined(CH446Q_BITBANG):
+ *
+ *   - unset (default): MUX.DAT/MUX.CS-CK (PC18/PC19) are shifted out via
+ *     the CH32X035's PIOC coprocessor. See ../README.md.
+ *   - defined: MUX.DAT/MUX.CS-CK are bit-banged as plain GPIOs from the
+ *     main CPU instead.
+ *
+ * Both drive the same wire protocol and claim the same pins.
+ */
+
+/* Configures MUX.RST/MUX.STB and MUX.DAT/MUX.CS-CK (PC18/PC19), and starts
+ * the PIOC core if that's the selected backend. Call once at startup. */
+void Ch446q_Init(void);
+
+/* Blocking: shifts one address+data word into the CH446Q (x: 0-15, y: 0-7,
+ * on: connect/disconnect), then pulses MUX.STB to latch it. */
+void Ch446q_Write(uint8_t x, uint8_t y, uint8_t on);
+
+/* Pulses MUX.RST, clearing every crosspoint (all channels disconnected). */
+void Ch446q_Reset(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* __CH446Q_H */

@@ -52,14 +52,17 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
   meter's `Vu_Level_For_mV()`) are set to the 1.5-2.7V charge-discharge
   range common to all three ITEN cells in `Datasheets/ITEN Battery/`, but
   not otherwise tuned/verified.
-* **CH446Q serial protocol.** `Mux_Write()` shifts out address + data bits
-  in the conventional order for this class of crosspoint switch (X3..X0,
-  Y2..Y0, then a data bit, MSB first, latched by a STB pulse), but this has
-  not been checked against a CH446Q timing diagram or with a logic
-  analyzer. See `pioc/README.md` for an alternative, also-unverified driver
-  that shifts DAT/CS-CK out via the CH32X035's PIOC coprocessor instead of
-  bit-banging them on the main CPU (PIOC's IO0/IO1 already line up with
-  `MUX.DAT`/`MUX.CS-CK` on PC18/PC19).
+* **CH446Q serial protocol.** `Ch446q_Write()` shifts out address + data
+  bits in the conventional order for this class of crosspoint switch
+  (X3..X0, Y2..Y0, then a data bit, MSB first, latched by a STB pulse), but
+  this has not been checked against a CH446Q timing diagram or with a logic
+  analyzer. Two, both equally unverified, implementations live side by side
+  in the `ch446q` library (`lib/ch446q/src/ch446q.c`) and are selected at
+  compile time (see `lib/ch446q/inc/ch446q.h`): by default DAT/CS-CK
+  (PC18/PC19) are shifted out via the CH32X035's PIOC coprocessor (see
+  `lib/ch446q/README.md`); adding `-DCH446Q_BITBANG` to an environment's
+  `build_flags` in `platformio.ini` switches to bit-banging the same two
+  pins from the main CPU instead.
 * **UART protocol.** USART3 itself doesn't parse anything - it's bridged
   byte-for-byte to USB (see "UART <-> USB bridge"), so whatever protocol
   ends up on the program connector is entirely up to the host and whatever
@@ -139,9 +142,9 @@ any contact bounce.
 
 For each of the 10 channels, in order:
 
-1. Disable every CH446Q crosspoint (`Mux_Reset()`).
+1. Disable every CH446Q crosspoint (`Ch446q_Reset()`).
 2. Wait `MUX_SETTLE_MS` (10ms, `#define`d in `main.c`).
-3. Connect that channel to `BAT_MON` (`Mux_Write()`) - the CH446Q has no
+3. Connect that channel to `BAT_MON` (`Ch446q_Write()`) - the CH446Q has no
    separate global output-enable, so its `STB` latch pulse both configures
    *and* enables the new crosspoint in the same call.
 4. Wait `MUX_SETTLE_MS` again to let the connection settle.
@@ -156,8 +159,8 @@ For each of the 10 channels, in order:
 Once all 10 channels have been measured, `Run_Channel_Scan()` calls
 `Mux_Connect_Charger()`: disable every crosspoint, wait `MUX_SETTLE_MS`,
 then connect *every* `BAT.CHx` to the charger output (`Y0`) at once (again,
-one `Mux_Write()` per channel - configure and enable happen together, same
-as during the scan itself). This is what keeps every connected ITEN cell
+one `Ch446q_Write()` per channel - configure and enable happen together,
+same as during the scan itself). This is what keeps every connected ITEN cell
 charging between scans, rather than leaving them all disconnected until the
 next button press.
 
@@ -175,7 +178,7 @@ charger-reconnect step) blocks the main loop for roughly 200ms, same as
 every other mux/ADC/LED operation in this firmware - there's no background
 timer to make the `MUX_SETTLE_MS` waits non-blocking (see "Status"). `main()`
 also calls `Mux_Connect_Charger()` once at startup (right after
-`Mux_GPIO_Init()`), so every channel charges by default from power-up, not
+`Ch446q_Init()`), so every channel charges by default from power-up, not
 just after the first button press.
 
 ### UART <-> USB bridge

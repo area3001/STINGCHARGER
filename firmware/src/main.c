@@ -60,6 +60,7 @@
 
 #include <ch32x035.h> /* both X033 and X035 */
 
+#include "ch446q.h"
 #include "debug.h"
 #include "usb_cdc.h"
 
@@ -68,29 +69,19 @@
  * -----------------------------------------------------------------------
  */
 
-/* CH446Q (U2) serial-mode control lines */
-#define MUX_RST_PORT  GPIOA /* PA1 */
-#define MUX_RST_PIN   GPIO_Pin_1
-#define MUX_STB_PORT  GPIOA /* PA2 */
-#define MUX_STB_PIN   GPIO_Pin_2
-#define MUX_DAT_PORT  GPIOC /* PC18 */
-#define MUX_DAT_PIN   GPIO_Pin_18
-#define MUX_CSCK_PORT GPIOC /* PC19 */
-#define MUX_CSCK_PIN  GPIO_Pin_19
-
 /* Battery-monitor ADC input (BAT_MON_BUFFER, buffered output of the mux) */
 #define BAT_MON_PORT    GPIOA /* PA0 */
 #define BAT_MON_PIN     GPIO_Pin_0
 #define BAT_MON_CHANNEL ADC_Channel_0
 
 /* User button (SW1) and dummy-load MOSFET gate (T1) */
-#define BUTTON_PORT       GPIOA /* PA4 */
-#define BUTTON_PIN        GPIO_Pin_4
-#define BUTTON_EXTI_LINE  EXTI_Line4
-#define BUTTON_EXTI_IRQ   EXTI7_0_IRQn
-#define BUTTON_DEBOUNCE_MS (50) /* held low after a scan finishes before re-arming the button IRQ */
-#define DUMMY_LOAD_PORT   GPIOA /* PA3 */
-#define DUMMY_LOAD_PIN    GPIO_Pin_3
+#define BUTTON_PORT        GPIOA /* PA4 */
+#define BUTTON_PIN         GPIO_Pin_4
+#define BUTTON_EXTI_LINE   EXTI_Line4
+#define BUTTON_EXTI_IRQ    EXTI7_0_IRQn
+#define BUTTON_DEBOUNCE_MS (50)  /* held low after a scan finishes before re-arming the button IRQ */
+#define DUMMY_LOAD_PORT    GPIOA /* PA3 */
+#define DUMMY_LOAD_PIN     GPIO_Pin_3
 
 /* Connector presence-detect inputs (externally pulled up to +5V by R1/R2;
  * pulled low by the mating connector when present) */
@@ -126,7 +117,7 @@
 /* Per-channel voltage scan (triggered by the user button - see
  * Scan_Channel()): settle time after clearing/making a CH446Q crosspoint,
  * and how many ADC samples to average per channel. */
-#define MUX_SETTLE_MS       (10)
+#define MUX_SETTLE_MS        (10)
 #define CHANNEL_SCAN_SAMPLES (16)
 
 #define MAIN_LOOP_PERIOD_MS (20) /* how often the main loop repeats - see Delay_Ms() at the bottom of it */
@@ -200,8 +191,8 @@ static const uint8_t channel_to_x[NUM_CHANNELS] = {
     13, /* BAT.CH8 */
     12, /* BAT.CH9 */
 };
-#define MUX_Y_BAT_MON  (1) /* CH446Q Y1 = BAT_MON, feeds the buffer op-amp (U3) -> PA0 */
-#define MUX_Y_CHARGER  (0) /* CH446Q Y0 = charger output, see Mux_Connect_Charger() */
+#define MUX_Y_BAT_MON (1) /* CH446Q Y1 = BAT_MON, feeds the buffer op-amp (U3) -> PA0 */
+#define MUX_Y_CHARGER (0) /* CH446Q Y0 = charger output, see Mux_Connect_Charger() */
 
 static uint16_t channel_mv[NUM_CHANNELS];
 
@@ -383,73 +374,19 @@ static void Set_Status_Color(uint8_t r, uint8_t g, uint8_t b)
  * CH446Q analog mux driver (serial-address mode, P/-S tied to GND)
  * -----------------------------------------------------------------------
  *
- * NOTE: the exact serial bit order/clock edge below follows the common
- * "shift 7 address bits (X3..X0, Y2..Y0) + 1 data bit, MSB first, then
- * pulse STB to latch" convention used by this class of crosspoint switch.
- * It has not been verified against a CH446Q timing diagram or on real
- * hardware - check with a logic analyzer before relying on it.
+ * MUX.DAT/MUX.CS-CK (PC18/PC19) are shifted out by Ch446q_Write(), and
+ * MUX.RST/MUX.STB (PA1/PA2) are configured and driven by Ch446q_Init()/
+ * Ch446q_Reset()/Ch446q_Write() themselves - either the CH32X035's PIOC
+ * coprocessor (default) or a plain-GPIO bit-banged fallback selected with
+ * the CH446Q_BITBANG build flag - see ../lib/ch446q/ (inc/ch446q.h,
+ * src/ch446q.c and README.md).
+ *
+ * NOTE: the exact serial bit order/clock edge follows the common "shift 7
+ * address bits (X3..X0, Y2..Y0) + 1 data bit, MSB first, then pulse STB to
+ * latch" convention used by this class of crosspoint switch. It has not
+ * been verified against a CH446Q timing diagram or on real hardware -
+ * check with a logic analyzer before relying on it.
  */
-
-static void Mux_GPIO_Init(void)
-{
-    GPIO_InitTypeDef GPIO_InitStructure = {0};
-
-    RCC_APB2PeriphClockCmd(RCC_APB2Periph_AFIO | RCC_APB2Periph_GPIOA | RCC_APB2Periph_GPIOC, ENABLE);
-
-    /* PC18/PC19 default to the DIO/DCK debug interface; free them for GPIO use. */
-    GPIO_PinRemapConfig(GPIO_Remap_SWJ_Disable, ENABLE);
-
-    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-
-    GPIO_InitStructure.GPIO_Pin = MUX_RST_PIN | MUX_STB_PIN;
-    GPIO_Init(MUX_RST_PORT, &GPIO_InitStructure);
-
-    GPIO_InitStructure.GPIO_Pin = MUX_DAT_PIN | MUX_CSCK_PIN;
-    GPIO_Init(MUX_DAT_PORT, &GPIO_InitStructure);
-
-    GPIO_WriteBit(MUX_RST_PORT, MUX_RST_PIN, Bit_SET);
-    GPIO_WriteBit(MUX_STB_PORT, MUX_STB_PIN, Bit_RESET);
-    GPIO_WriteBit(MUX_CSCK_PORT, MUX_CSCK_PIN, Bit_RESET);
-}
-
-/* Clear every crosspoint (all channels disconnected). */
-static void Mux_Reset(void)
-{
-    GPIO_WriteBit(MUX_RST_PORT, MUX_RST_PIN, Bit_RESET);
-    Delay_Us(10);
-    GPIO_WriteBit(MUX_RST_PORT, MUX_RST_PIN, Bit_SET);
-    Delay_Us(10);
-}
-
-/* Program one crosspoint (x: 0-15, y: 0-7, on: connect/disconnect). */
-static void Mux_Write(uint8_t x, uint8_t y, uint8_t on)
-{
-    uint8_t bits[8] = {
-        (uint8_t)((x >> 3) & 1),
-        (uint8_t)((x >> 2) & 1),
-        (uint8_t)((x >> 1) & 1),
-        (uint8_t)(x & 1),
-        (uint8_t)((y >> 2) & 1),
-        (uint8_t)((y >> 1) & 1),
-        (uint8_t)(y & 1),
-        (uint8_t)(on ? 1 : 0),
-    };
-
-    for (int i = 0; i < 8; i++)
-    {
-        GPIO_WriteBit(MUX_DAT_PORT, MUX_DAT_PIN, bits[i] ? Bit_SET : Bit_RESET);
-        Delay_Us(1);
-        GPIO_WriteBit(MUX_CSCK_PORT, MUX_CSCK_PIN, Bit_SET);
-        Delay_Us(1);
-        GPIO_WriteBit(MUX_CSCK_PORT, MUX_CSCK_PIN, Bit_RESET);
-        Delay_Us(1);
-    }
-
-    GPIO_WriteBit(MUX_STB_PORT, MUX_STB_PIN, Bit_SET);
-    Delay_Us(1);
-    GPIO_WriteBit(MUX_STB_PORT, MUX_STB_PIN, Bit_RESET);
-}
 
 /* -----------------------------------------------------------------------
  * Battery-monitor ADC (single channel, PA0)
@@ -693,12 +630,12 @@ static void Uart_Bridge_Service(void)
 
 typedef enum
 {
-    SCAN_STATE_MUX_DISABLE = 0,   /* 1. disable all CH446Q outputs */
-    SCAN_STATE_SETTLE_DISABLE,    /* 2. wait MUX_SETTLE_MS */
-    SCAN_STATE_MUX_CONNECT,       /* 3+4. connect BAT.CH<n> -> BAT_MON and enable it */
-    SCAN_STATE_SETTLE_CONNECT,    /* 5. wait MUX_SETTLE_MS to let it settle */
-    SCAN_STATE_SAMPLE,            /* 6+7. average multiple ADC reads */
-    SCAN_STATE_REPORT,            /* 8. report over USB-CDC + update the VU meter */
+    SCAN_STATE_MUX_DISABLE = 0, /* 1. disable all CH446Q outputs */
+    SCAN_STATE_SETTLE_DISABLE,  /* 2. wait MUX_SETTLE_MS */
+    SCAN_STATE_MUX_CONNECT,     /* 3+4. connect BAT.CH<n> -> BAT_MON and enable it */
+    SCAN_STATE_SETTLE_CONNECT,  /* 5. wait MUX_SETTLE_MS to let it settle */
+    SCAN_STATE_SAMPLE,          /* 6+7. average multiple ADC reads */
+    SCAN_STATE_REPORT,          /* 8. report over USB-CDC + update the VU meter */
     SCAN_STATE_DONE,
 } scan_state_t;
 
@@ -717,57 +654,58 @@ static void Scan_Channel(uint8_t channel)
     {
         switch (state)
         {
-        case SCAN_STATE_MUX_DISABLE:
-            Mux_Reset(); /* clears every CH446Q crosspoint */
-            state = SCAN_STATE_SETTLE_DISABLE;
-            break;
+            case SCAN_STATE_MUX_DISABLE:
+                Ch446q_Reset(); /* clears every CH446Q crosspoint */
+                state = SCAN_STATE_SETTLE_DISABLE;
+                break;
 
-        case SCAN_STATE_SETTLE_DISABLE:
-            Delay_Ms(MUX_SETTLE_MS);
-            state = SCAN_STATE_MUX_CONNECT;
-            break;
+            case SCAN_STATE_SETTLE_DISABLE:
+                Delay_Ms(MUX_SETTLE_MS);
+                state = SCAN_STATE_MUX_CONNECT;
+                break;
 
-        case SCAN_STATE_MUX_CONNECT:
-            /* The CH446Q has no separate global output-enable: its STB
-             * pulse both programs and enables the new crosspoint in the
-             * same operation, so "configure" and "enable" collapse into
-             * this one Mux_Write() call. */
-            Mux_Write(channel_to_x[channel], MUX_Y_BAT_MON, 1);
-            state = SCAN_STATE_SETTLE_CONNECT;
-            break;
+            case SCAN_STATE_MUX_CONNECT:
+                /* The CH446Q has no separate global output-enable: its STB
+                 * pulse both programs and enables the new crosspoint in the
+                 * same operation, so "configure" and "enable" collapse into
+                 * this one Ch446q_Write() call. */
+                Ch446q_Write(channel_to_x[channel], MUX_Y_BAT_MON, 1);
+                state = SCAN_STATE_SETTLE_CONNECT;
+                break;
 
-        case SCAN_STATE_SETTLE_CONNECT:
-            Delay_Ms(MUX_SETTLE_MS);
-            state = SCAN_STATE_SAMPLE;
-            break;
+            case SCAN_STATE_SETTLE_CONNECT:
+                Delay_Ms(MUX_SETTLE_MS);
+                state = SCAN_STATE_SAMPLE;
+                break;
 
-        case SCAN_STATE_SAMPLE:
-            mv = Bat_Mon_Read_mV_Averaged(CHANNEL_SCAN_SAMPLES);
-            state = SCAN_STATE_REPORT;
-            break;
+            case SCAN_STATE_SAMPLE:
+                mv = Bat_Mon_Read_mV_Averaged(CHANNEL_SCAN_SAMPLES);
+                state = SCAN_STATE_REPORT;
+                break;
 
-        case SCAN_STATE_REPORT:
-            channel_mv[channel] = mv;
-            Set_Channel_VU_Meter(channel, mv);
+            case SCAN_STATE_REPORT:
+                channel_mv[channel] = mv;
+                Set_Channel_VU_Meter(channel, mv);
+                // w2812_sync();
 
-            if (USB_CDC_IsOpen(USB_CDC_REPORT_PORT))
-            {
-                char line[32];
-                int len = snprintf(line, sizeof(line), "CH%u %u mV\r\n", (unsigned)channel, (unsigned)mv);
-                if (len > 0)
+                if (USB_CDC_IsOpen(USB_CDC_REPORT_PORT))
                 {
-                    USB_CDC_Write(USB_CDC_REPORT_PORT, (uint8_t *)line, (uint16_t)len);
+                    char line[32];
+                    int len = snprintf(line, sizeof(line), "CH%u %u mV\r\n", (unsigned)channel, (unsigned)mv);
+                    if (len > 0)
+                    {
+                        USB_CDC_Write(USB_CDC_REPORT_PORT, (uint8_t *)line, (uint16_t)len);
+                    }
                 }
-            }
-            USB_CDC_Poll(); /* flush this channel's report before moving on */
+                USB_CDC_Poll(); /* flush this channel's report before moving on */
 
-            PRINT("CH%u: %u mV\r\n", (unsigned)channel, (unsigned)mv);
-            state = SCAN_STATE_DONE;
-            break;
+                PRINT("CH%u: %u mV\r\n", (unsigned)channel, (unsigned)mv);
+                state = SCAN_STATE_DONE;
+                break;
 
-        case SCAN_STATE_DONE:
-        default:
-            break;
+            case SCAN_STATE_DONE:
+            default:
+                break;
         }
     }
 }
@@ -776,14 +714,14 @@ static void Scan_Channel(uint8_t channel)
  * output (Y0) so all connected ITEN cells resume charging between scans. */
 static void Mux_Connect_Charger(void)
 {
-    Mux_Reset(); /* 1. disable all outputs */
+    Ch446q_Reset();          /* 1. disable all outputs */
     Delay_Ms(MUX_SETTLE_MS); /* 2. wait 10ms */
 
     for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++)
     {
         /* 3+4. connect *and* enable BAT.CH<n> -> Y0: as in Scan_Channel(),
          * the CH446Q's STB pulse does both atomically per crosspoint. */
-        Mux_Write(channel_to_x[channel], MUX_Y_CHARGER, 1);
+        Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, 1);
     }
 }
 
@@ -818,7 +756,7 @@ int main(void)
     SystemCoreClockUpdate();
     Delay_Init();
 
-    /* 1-second window for the SWD debugger to attach before Mux_GPIO_Init()
+    /* 1-second window for the SWD debugger to attach before Ch446q_Init()
      * disables the DIO/DCK debug interface to reclaim PC18/PC19. */
     Delay_Ms(1000);
 
@@ -827,7 +765,7 @@ int main(void)
     Digital_IO_Init();
     Dummy_Load_Timer_Init();
     Button_EXTI_Init();
-    Mux_GPIO_Init();
+    Ch446q_Init();         /* claims PA1/PA2 (RST/STB) and PC18/PC19 (DAT/CS-CK), see ch446q.h for which backend */
     Mux_Connect_Charger(); /* charge every connected cell by default until the first scan */
     Bat_Mon_ADC_Init();
     USB_CDC_Init();
