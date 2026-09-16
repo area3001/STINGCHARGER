@@ -11,18 +11,18 @@ extern "C" {
 #include "usb_cdc_desc.h"
 
 /* Generic CH32X035 USBFS device-mode engine: control-transfer/enumeration
- * state machine for a single-configuration, 3-physical-endpoint device
- * (EP0 control, EP1 interrupt IN, EP2 bulk shared both ways). Adapted from
+ * state machine for a single-configuration, multi-endpoint composite
+ * device (EP0 control; a notification + shared-bulk endpoint pair per CDC
+ * instance - see usb_cdc.h's usb_cdc_port_cfg[]). Adapted from
  * jobitjoseph's CH32X035_USBSerial (github.com/jobitjoseph/CH32X035_USBSerial),
  * itself much smaller than WCH's own SimulateCDC example this driver was
  * originally based on - see ./README.md for what changed and why.
  *
  * This half is class-agnostic (no CDC knowledge); the CDC-specific data
- * plane (endpoint 2 servicing, line coding) is in usb_cdc.c/.h. */
+ * plane (endpoint servicing, line coding, per-instance ring buffers) is in
+ * usb_cdc.c/.h. */
 
 #define DEF_UEP0 0x00
-#define DEF_UEP1 0x01
-#define DEF_UEP2 0x02
 
 #define pUSBFS_SetupReqPak ((PUSB_SETUP_REQ)USBFS_EP0_Buf)
 
@@ -44,11 +44,11 @@ extern volatile uint16_t USBFS_SetupReqLen;
 extern volatile uint8_t USBFS_DevConfig;
 extern volatile uint8_t USBFS_DevAddr;
 
-/* Endpoint 0/1 buffers. Endpoint 2 (bulk, both directions) has its own
- * 128-byte buffer declared in usb_cdc.c: bytes [0..63] for OUT (host ->
- * device), [64..127] for IN (device -> host) - see ./README.md. */
+/* Endpoint 0 buffer. Every CDC instance's data endpoint has its own
+ * 128-byte buffer, declared in usb_cdc.c - see USB_CDC_PortBuf(); every
+ * instance's (unused) notification endpoint shares one small dummy buffer,
+ * declared in usb_cdc.c as USBFS_Notif_Buf. */
 extern __attribute__((aligned(4))) uint8_t USBFS_EP0_Buf[];
-extern __attribute__((aligned(4))) uint8_t USBFS_EP1_Buf[];
 
 /* Brings up the USBFS device: GPIO, PHY pull-ups, endpoints, and the
  * enumeration interrupt. Call once at startup; PWR_VDD_SupplyVoltage()
@@ -58,9 +58,24 @@ void USBFS_Device_Init(FunctionalState sta, PWR_VDD VDD_Voltage);
 /* Enables the AFIO/USBFS peripheral clocks. Call before USBFS_Device_Init(). */
 void USBFS_RCC_Init(void);
 
-/* Copies len bytes from USB_CDC_LineCoding()-style descriptor pointers (or
- * any const buffer) into USBFS_EP0_Buf, for the control-transfer IN stage. */
+/* Copies len bytes from a descriptor/line-coding buffer into USBFS_EP0_Buf,
+ * for the control-transfer IN stage. */
 void USBFS_EP0_CopyDescr(const uint8_t *src, uint8_t len);
+
+/* -----------------------------------------------------------------------
+ * Per-endpoint hardware register access, for endpoints 1/2/3/5 (the ones
+ * usb_cdc_port_cfg[] actually uses). The SFR block isn't laid out as a
+ * uniform array of identical endpoint register groups - EP0-4 share one
+ * layout, EP5-7 a different one further down the struct - so these switch
+ * on the endpoint number instead of indexing a register array. Used by
+ * both this file (endpoint init) and usb_cdc.c (runtime IN/OUT servicing).
+ * -----------------------------------------------------------------------
+ */
+
+void USBFS_Ep_Set_Dma(uint8_t ep, void *buf);
+void USBFS_Ep_Set_Ctrl_H(uint8_t ep, uint16_t value);
+uint16_t USBFS_Ep_Get_Ctrl_H(uint8_t ep);
+void USBFS_Ep_Set_Tx_Len(uint8_t ep, uint16_t len);
 
 #ifdef __cplusplus
 }

@@ -19,13 +19,16 @@ Sting Charger is a 10-channel battery charger/monitor controller:
   test/calibration purposes, toggled on/off every
   `DUMMY_LOAD_TOGGLE_INTERVAL_S` seconds by a TIM3 timer interrupt (see
   "Status" - what should actually drive it is still open).
-* A program connector (P3) carrying UART, a presence-detect pin, and 10
-  per-channel enable lines (`EN0`..`EN9`) intended to gate charging on a
-  separate board.
+* A program connector (P3) carrying UART (USART3, bridged transparently to
+  USB - see below), a presence-detect pin, and 10 per-channel enable lines
+  (`EN0`..`EN9`) intended to gate charging on a separate board.
 * A USB-C connector (J1) wired to the MCU's native USB pins for power, ISP
   flashing (see "Flashing" below), and a USB-CDC (virtual COM port) driver
-  (`lib/usb_cdc/`) used to report channel-scan results to a connected host -
-  see `lib/usb_cdc/README.md`.
+  (`lib/usb_cdc/`) exposing two virtual COM ports: one reports channel-scan
+  results, the other is a transparent byte-for-byte bridge to USART3/P3 (so
+  a host can talk to whatever's on the program connector over USB instead
+  of needing its own UART adapter) - see `lib/usb_cdc/README.md` and
+  "UART <-> USB bridge" below.
 
 ### Status
 
@@ -57,17 +60,20 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
   that shifts DAT/CS-CK out via the CH32X035's PIOC coprocessor instead of
   bit-banging them on the main CPU (PIOC's IO0/IO1 already line up with
   `MUX.DAT`/`MUX.CS-CK` on PC18/PC19).
-* **UART protocol.** USART3 is initialized (115200 8N1) but nothing is
-  sent or parsed yet.
+* **UART protocol.** USART3 itself doesn't parse anything - it's bridged
+  byte-for-byte to USB (see "UART <-> USB bridge"), so whatever protocol
+  ends up on the program connector is entirely up to the host and whatever
+  it's talking to.
 * **Channel scan blocks the main loop.** The ~200ms button-triggered scan
   (see "Channel scan") uses the same blocking `Delay_Ms()`/`Delay_Us()` as
   the rest of this firmware; there's no background timer to make it
-  non-blocking, so nothing else (status LEDs, USB-CDC RX, a second button
-  press) is serviced mid-scan.
-* **USB-CDC.** `lib/usb_cdc/` (see its README) implements a virtual COM
-  port over J1's native USB pins and is now wired into `main.c` (used to
-  report channel-scan results - see "Channel scan"), but still hasn't been
-  run on real hardware or against a host CDC-ACM driver.
+  non-blocking, so nothing else (status LEDs, USB-CDC RX, the UART bridge,
+  a second button press) is serviced mid-scan.
+* **USB-CDC.** `lib/usb_cdc/` (see its README) implements two virtual COM
+  ports over J1's native USB pins (one composite device, two CDC-ACM
+  functions), both now wired into `main.c` - see "Channel scan" and "UART
+  <-> USB bridge". Still hasn't been run on real hardware or against a host
+  CDC-ACM driver.
 * **SW2** (near the USB D+/D- lines, pulled up through R7) does not appear
   to connect to any MCU GPIO on the schematic; its purpose is unclear and
   it is not used by this firmware.
@@ -84,8 +90,8 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
 | PA5, PA6 | - | Unused |
 | PA7 | `LED.DATA` | WS2812 chain (SPI1 MOSI + DMA) |
 | PB0 | `DEBUG.TX` | Debug `PRINT()` output (USART4 TX, `debug` env only), TX-only, broken out to 2-pin debug header P4 (`DEBUG.TX`/GND) |
-| PB3 | `UART.Rx` (USART3 TX) | To program connector P3 |
-| PB4 | `UART.Tx` (USART3 RX) | To program connector P3 |
+| PB3 | `UART.Rx` (USART3 TX) | To program connector P3; bridged to USB, see "UART <-> USB bridge" |
+| PB4 | `UART.Tx` (USART3 RX) | To program connector P3, pulled up (`IPU`); bridged to USB, see "UART <-> USB bridge" |
 | PB5..PB12, PC14, PC15 | `EN0`..`EN9` | Per-channel enable, to program connector P3 |
 | PC0 | `PRG.CONNECT` | Program connector presence detect, active low |
 | PC3 | `CHG.CONNECT` | Battery connector presence detect, active low |
@@ -115,8 +121,10 @@ The 10 battery channels are wired to the CH446Q's X inputs in this order
 | BAT.CH8 | X13 |
 | BAT.CH9 | X12 |
 
-The mux's `Y1` output is `BAT_MON`; `Y7` (`EXT_MON`) is broken out to a
-2-pin test header (P1) but not used by this firmware.
+The mux's `Y1` output is `BAT_MON`; `Y0` is the charger output (see
+"Channel scan" - every channel is reconnected there between scans); `Y7`
+(`EXT_MON`) is broken out to a 2-pin test header (P1) but not used by this
+firmware.
 
 ### Channel scan
 
@@ -145,10 +153,63 @@ For each of the 10 channels, in order:
    how full the reading is between `BATTERY_MV_EMPTY` and
    `BATTERY_MV_FULL`, colored red/yellow/green same as before).
 
-The whole scan (10 channels x ~20ms of settling + sampling each) blocks the
-main loop for roughly 200ms, same as every other mux/ADC/LED operation in
-this firmware - there's no background timer to make the `MUX_SETTLE_MS`
-waits non-blocking (see "Status").
+Once all 10 channels have been measured, `Run_Channel_Scan()` calls
+`Mux_Connect_Charger()`: disable every crosspoint, wait `MUX_SETTLE_MS`,
+then connect *every* `BAT.CHx` to the charger output (`Y0`) at once (again,
+one `Mux_Write()` per channel - configure and enable happen together, same
+as during the scan itself). This is what keeps every connected ITEN cell
+charging between scans, rather than leaving them all disconnected until the
+next button press.
+
+`Run_Channel_Scan()` also (re)starts a `VU_METER_DISPLAY_S` (5s) countdown
+(`vu_meter_off_in_ms`), decremented by `MAIN_LOOP_PERIOD_MS` on every main
+loop iteration - no separate timer peripheral, since the main loop already
+runs on its own steady ~20ms cadence (`Delay_Ms(MAIN_LOOP_PERIOD_MS)` at the
+bottom of it). When it reaches 0, `Clear_Channel_LEDs()` blanks the 30
+channel LEDs (the 3 STATUS LEDs are unaffected), so the last scan's VU-meter
+reading doesn't stay lit indefinitely. Pressing the button again mid-countdown
+restarts it from `VU_METER_DISPLAY_S` once the new scan finishes.
+
+The whole scan (10 channels x ~20ms of settling + sampling each, plus the
+charger-reconnect step) blocks the main loop for roughly 200ms, same as
+every other mux/ADC/LED operation in this firmware - there's no background
+timer to make the `MUX_SETTLE_MS` waits non-blocking (see "Status"). `main()`
+also calls `Mux_Connect_Charger()` once at startup (right after
+`Mux_GPIO_Init()`), so every channel charges by default from power-up, not
+just after the first button press.
+
+### UART <-> USB bridge
+
+`USB_CDC_UART_BRIDGE_PORT` (`main.c`, currently instance `1`) is bridged
+transparently, byte-for-byte, to USART3/the program connector (P3) - it
+carries no protocol of its own, so a host can talk to whatever's on the
+other end of P3 (e.g. a device being programmed) over USB instead of
+needing a separate UART adapter wired to P3 directly.
+
+- **UART -> USB**: `USART3_IRQHandler()` (an RXNE interrupt) copies each
+  received byte into a 256-byte ring (`uart_rx_buf`); `Uart_Bridge_Service()`
+  (called every main-loop iteration, alongside `USB_CDC_Poll()`) drains up
+  to `UART_BRIDGE_CHUNK` (64) bytes of it per call into
+  `USB_CDC_Write(USB_CDC_UART_BRIDGE_PORT, ...)`. If that ring fills up
+  (e.g. `Uart_Bridge_Service()` isn't being called often enough, or
+  `USB_CDC_Write()` can't enqueue fast enough because the host isn't
+  reading), further received bytes are simply dropped rather than
+  overwriting older ones - there's no flow control back to whatever's
+  driving P3.
+- **USB -> UART**: `Uart_Bridge_Service()` reads up to `UART_BRIDGE_CHUNK`
+  bytes from `USB_CDC_UART_BRIDGE_PORT` and writes them to USART3 with a
+  blocking wait on `USART_FLAG_TXE` per byte (fine at 115200 baud - at
+  most ~64 x 87us = ~5.6ms of the main loop's ~20ms budget).
+
+`PB4` (USART3 RX, the `UART.Tx` net) is configured `GPIO_Mode_IPU` (pulled
+up), not the floating input STM32-style USART code more commonly uses, so
+that an unconnected/floating program connector idles at the UART's actual
+idle level (high) instead of picking up noise as spurious framing errors -
+see `USART3_Init()`. This was also a real bug fix: the pre-bridge revision
+of `USART3_Init()` configured *both* `PB3` (TX) and `PB4` (RX) as
+`GPIO_Mode_AF_PP` (push-pull output), which is correct for TX but not RX -
+harmless while nothing used USART3's RX path, but would have prevented
+receiving anything at all now that this bridge depends on it.
 
 ## Building
 

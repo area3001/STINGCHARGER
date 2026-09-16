@@ -17,70 +17,122 @@ analyzer or at least a serial terminal before relying on it.
 
 - `usbfs_device.c`/`.h` - the generic USB device engine: enumeration and
   the EP0 control-transfer state machine for a single-configuration,
-  3-physical-endpoint device. Class-agnostic (no CDC knowledge); dispatches
-  bulk/class events to hooks implemented in `usb_cdc.c`.
-- `usb_cdc.c`/`.h` - the CDC data plane: ring buffers plus the public
-  `USB_CDC_Init/Poll/Write/Read/Available/IsOpen()` API.
-- `usb_cdc_desc.c`/`.h` - USB descriptors: an Interface Association
-  Descriptor grouping one CDC-ACM Communications + Data interface pair,
-  VID/PID `0x16C0`/`0x27DD` (see "VID/PID" below), strings branded
-  "Sting Charger". The serial number string is unique per chip - see
-  "Per-chip serial number".
+  multi-endpoint composite device. Class-agnostic (no CDC knowledge);
+  dispatches bulk/class events to hooks implemented in `usb_cdc.c`, routing
+  them to the right CDC instance.
+- `usb_cdc.c`/`.h` - the CDC data plane: per-instance ring buffers plus the
+  public `USB_CDC_Init/Poll/Write/Read/Available/IsOpen()` API. Every
+  function except `Init()`/`Poll()` takes an `instance` argument, `0`..
+  `USB_CDC_NUM_INSTANCES-1` - see "Multiple CDC instances" below.
+- `usb_cdc_desc.c`/`.h` - USB descriptors: one Interface Association
+  Descriptor per CDC instance, each grouping a CDC-ACM Communications +
+  Data interface pair, VID/PID `0x16C0`/`0x27DD` (see "VID/PID" below),
+  strings branded "Sting Charger" ("CDC Serial 0"/"CDC Serial 1" per
+  instance). The serial number string is unique per chip, shared by both
+  instances (they're one composite device) - see "Per-chip serial number".
+
+## Multiple CDC instances
+
+This driver exposes `USB_CDC_NUM_INSTANCES` (`usb_cdc.h`, currently 2)
+independent CDC-ACM functions over the *same* USB connection - the host
+sees one composite device that enumerates as multiple virtual COM ports
+(e.g. `/dev/ttyACM0` + `/dev/ttyACM1`, or `COM3` + `COM4`), each with its
+own pair of ring buffers, line coding, and hardware endpoints. Every
+instance is independent: reading/writing one never affects the other, and
+either can be idle while the other is in use.
+
+`USB_CDC_IsOpen()` reflects the whole device's enumeration/configuration
+state (`SET_CONFIGURATION`), which is the same for every instance - CDC-ACM
+doesn't have a per-function "configured" state, only per-function line
+coding/control-line state (and this driver doesn't track DTR at all - see
+below). It still takes an `instance` argument for API symmetry and to leave
+room for that later.
+
+Adding a third instance means: picking two free endpoint numbers (see
+"Endpoint layout"), adding a row to `usb_cdc_port_cfg[]` in `usb_cdc.c`,
+adding an IAD+2-interfaces+2-endpoints block to `MyCfgDescr` in
+`usb_cdc_desc.c` (recomputing `wTotalLength` and `bNumInterfaces`), and a
+new interface string. `USB_CDC_NUM_INSTANCES` and everything else in
+`usb_cdc.c`/`usbfs_device.c` is already written generically over that count.
 
 ## Endpoint layout
 
-Only 3 physical endpoints, matching the reference this is adapted from
-(WCH's own official `SimulateCDC` example - which this driver was
-originally based on, before this rebase - uses 4):
+7 of the CH32X035 USBFS peripheral's 8 physical endpoints are usable for
+this (EP0 is control-only); EP4 is skipped because unlike EP1/2/3/5/6/7 it
+has no endpoint-specific DMA address register of its own (its buffer has to
+be carved out of EP0's, which this driver doesn't bother with). Each CDC
+instance uses 2 of the remaining 6 (EP1/2/3/5/6/7), so up to 3 instances fit
+without needing EP4's awkward buffer sharing - see "Multiple CDC instances"
+for adding a third.
 
 - **EP0** (control, 64 bytes): enumeration and the CDC class requests
-  (`SET`/`GET_LINE_CODING`, `SET_CONTROL_LINE_STATE`).
-- **EP1** (interrupt IN, 8 bytes): required to exist by the CDC-ACM
-  Communications interface descriptor, but this driver never sends
-  notifications on it (same as the reference).
-- **EP2** (bulk, 64 bytes each way, *same endpoint number for both
-  directions*): host->device (OUT) and device->host (IN) share one 128-byte
-  hardware buffer - bytes `[0..63]` for OUT, `[64..127]` for IN (the
-  `UEP2_3_MOD` "1 1 0" buffer mode documented in `ch32x035_usb.h`, right
-  next to `USBFS_UEP2_RX_EN`/`USBFS_UEP2_TX_EN`). Enabling
-  `USBFS_UEP_T_AUTO_TOG` lets the hardware track the DATA0/1 toggle bit for
-  both directions on its own, instead of the ISR flipping `UEP_T_TOG` by
-  hand on every completed transfer (which the earlier, WCH-`SimulateCDC`-
-  based revision of this driver had to do for its EP1/EP3).
+  (`SET`/`GET_LINE_CODING`, `SET_CONTROL_LINE_STATE`), routed to the right
+  instance by the SETUP packet's `wIndex` (the target Communications
+  interface number - see `usb_cdc_port_cfg[]`'s `comm_itf` field).
+- Per instance, a **notification** endpoint (interrupt IN, 8 bytes) -
+  required to exist by the CDC-ACM Communications interface descriptor, but
+  this driver never sends anything on it (same as the reference this was
+  adapted from), so every instance's notification endpoint safely shares
+  one small dummy hardware buffer (`USBFS_Notif_Buf`). Instance 0 uses EP1,
+  instance 1 EP3.
+- Per instance, a **data** endpoint (bulk, 64 bytes each way, *same
+  endpoint number for both directions*): host->device (OUT) and
+  device->host (IN) share one 128-byte hardware buffer - bytes `[0..63]`
+  for OUT, `[64..127]` for IN (the `UEPn_RX_EN`/`UEPn_TX_EN` "1 1 0" buffer
+  mode documented in `ch32x035_usb.h`). Enabling `USBFS_UEP_T_AUTO_TOG` lets
+  the hardware track the DATA0/1 toggle bit for both directions on its own,
+  instead of the ISR flipping `UEP_T_TOG` by hand on every completed
+  transfer (which the earlier, WCH-`SimulateCDC`-based revision of this
+  driver had to do). Instance 0 uses EP2 (as the single-instance version of
+  this driver always did), instance 1 EP5 - EP6/EP7 are free for a third
+  instance.
+
+Because EP0-4 and EP5-7 sit in differently-shaped register blocks in the
+SFR map (EP5-7 don't have a uniform array layout with EP0-4), per-endpoint
+register access (DMA address, `CTRL_H`, `TX_LEN`) goes through small
+`USBFS_Ep_*()` switch-on-endpoint-number helper functions in
+`usbfs_device.c`/`.h` rather than indexing a register array.
 
 Standard control requests beyond `GET_DESCRIPTOR`/`SET_ADDRESS`/
 `GET`+`SET_CONFIGURATION`/`GET_STATUS` (i.e. `GET`/`SET_INTERFACE`,
 `{GET,SET,CLEAR}_FEATURE`) aren't handled and get STALLed, matching the
-reference - fine for a single-configuration, single-altsetting device that
-doesn't support remote wakeup or endpoint halt/unhalt, which is all this is.
+reference - fine for a single-configuration device with single-altsetting
+interfaces that doesn't support remote wakeup or endpoint halt/unhalt,
+which is all this is.
 
 ## Usage
 
 ```c
 #include "usb_cdc.h"
 
+#define PORT_A 0
+#define PORT_B 1
+
 int main(void)
 {
     /* ...Delay_Init(), etc... */
-    USB_CDC_Init();
+    USB_CDC_Init(); /* brings up every instance */
 
     while (1)
     {
-        USB_CDC_Poll(); /* drains the TX ring into the host; call every iteration */
+        USB_CDC_Poll(); /* drains every instance's TX ring into the host; call every iteration */
 
         uint8_t buf[64];
-        uint16_t n = USB_CDC_Read(buf, sizeof(buf));
+        uint16_t n = USB_CDC_Read(PORT_A, buf, sizeof(buf));
         if (n) {
-            USB_CDC_Write(buf, n); /* e.g. echo back what the host sent */
+            USB_CDC_Write(PORT_A, buf, n); /* e.g. echo back what PORT_A's host sent, on PORT_A */
         }
     }
 }
 ```
 
-`USB_CDC_Write()`/`USB_CDC_Read()` never block - `Write()` enqueues into a
-1KB ring (dropping bytes past that if the host isn't reading fast enough
-or isn't connected at all: check `USB_CDC_IsOpen()` first if that matters),
-and `Read()` copies out whatever's already arrived.
+`USB_CDC_Write()`/`USB_CDC_Read()` never block - `Write()` enqueues into
+that instance's own 1KB ring (dropping bytes past that if the host isn't
+reading fast enough or isn't connected at all: check `USB_CDC_IsOpen()`
+first if that matters), and `Read()` copies out whatever's already arrived
+on that instance. `PORT_A`/`PORT_B` above are just illustrative names for
+readability at call sites - the API itself only deals in plain `0`..
+`USB_CDC_NUM_INSTANCES-1` indices, same as `usb_cdc_port_cfg[]`.
 
 ## How it differs from jobitjoseph/CH32X035_USBSerial
 
@@ -133,8 +185,14 @@ already does this in the right order, so nothing else to wire up.
 
 ## Integrating
 
-Nothing in `../src/` references this yet - add `#include "usb_cdc.h"` from
-`main.c` (PlatformIO's LDF will then pull the library into the build; it's
-otherwise not compiled at all) and call `USB_CDC_Init()`/`USB_CDC_Poll()` as
-shown above. `USBFS_IRQHandler` is defined inside the library
+`../src/main.c` already does this: `#include "usb_cdc.h"` (PlatformIO's LDF
+picks up the library from that alone; it's otherwise not compiled at all),
+`USB_CDC_Init()` once at startup, `USB_CDC_Poll()` every main-loop
+iteration. `USBFS_IRQHandler` is defined inside the library
 (`usbfs_device.c`) - don't define it again in `../src/`.
+
+Both instances are used by this firmware: `USB_CDC_REPORT_PORT` (`main.c`,
+currently `0`) reports `Scan_Channel()`'s results - see `../README.md`'s
+"Channel scan" - and `USB_CDC_UART_BRIDGE_PORT` (currently `1`) is bridged
+transparently to USART3/the program connector - see `../README.md`'s
+"UART <-> USB bridge".

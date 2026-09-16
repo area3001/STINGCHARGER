@@ -8,8 +8,11 @@
  *     of the 10 battery channels (BAT.CH0..BAT.CH9, fed from the battery
  *     connector P2) is wired to one of its X inputs. Its Y1 output
  *     ("BAT_MON") is the single analog signal that carries whichever
- *     channel is currently selected. U2 is driven in serial-address mode
- *     (P/-S tied to GND) over 4 GPIOs: MUX.RST/MUX.DAT/MUX.CS-CK/MUX.STB.
+ *     channel is currently selected for measurement; its Y0 output is the
+ *     charger output - between scans, every channel is connected to Y0 at
+ *     once so all connected ITEN cells keep charging (see
+ *     Mux_Connect_Charger()). U2 is driven in serial-address mode (P/-S
+ *     tied to GND) over 4 GPIOs: MUX.RST/MUX.DAT/MUX.CS-CK/MUX.STB.
  *   - U3 (dual op-amp): wired as a unity-gain buffer between BAT_MON and
  *     BAT_MON_BUFFER, which feeds the MCU's ADC (PA0). This lets the mux
  *     drive the ADC input without loading down the selected battery channel.
@@ -31,7 +34,8 @@
  *     TBD).
  *   - J1: USB-C, wired directly to the MCU's native USB pins (PC16/PC17)
  *     for power (+5V), to WCH's USB ISP bootloader (see README "Flashing"),
- *     and now also to a USB-CDC virtual COM port (lib/usb_cdc/) used to
+ *     and now also to two USB-CDC virtual COM ports (lib/usb_cdc/, one
+ *     composite device); only USB_CDC_REPORT_PORT is used so far, to
  *     report battery voltages to a connected host.
  *
  * Pressing the user button (SW1/PA4, debounced EXTI4 interrupt) triggers a
@@ -39,7 +43,11 @@
  * CH446Q mux is cleared, settled, reconnected to that channel, settled
  * again, sampled multiple times on the ADC and averaged, then the result is
  * reported over USB-CDC (if a host is connected) and that channel's 3 LEDs
- * are set as a little VU meter. See Scan_Channel()/Run_Channel_Scan().
+ * are set as a little VU meter. See Scan_Channel()/Run_Channel_Scan(). Once
+ * every channel has been measured, all 10 are reconnected to the charger
+ * output (Y0) so charging resumes until the next scan - Mux_Connect_Charger().
+ * The VU meter LEDs themselves blank again after VU_METER_DISPLAY_S seconds
+ * (vu_meter_off_in_ms in the main loop).
  *
  * This firmware currently implements the plumbing for all of the above
  * (mux channel select, ADC read, per-channel/status LED feedback, USB-CDC
@@ -109,11 +117,23 @@
 
 #define UART_BAUDRATE (115200)
 
+/* Which of usb_cdc.h's USB_CDC_NUM_INSTANCES virtual COM ports carries the
+ * channel-scan report (see Scan_Channel()), and which is bridged
+ * transparently to USART3/the program connector (see Uart_Bridge_Service()). */
+#define USB_CDC_REPORT_PORT      (0)
+#define USB_CDC_UART_BRIDGE_PORT (1)
+
 /* Per-channel voltage scan (triggered by the user button - see
  * Scan_Channel()): settle time after clearing/making a CH446Q crosspoint,
  * and how many ADC samples to average per channel. */
 #define MUX_SETTLE_MS       (10)
 #define CHANNEL_SCAN_SAMPLES (16)
+
+#define MAIN_LOOP_PERIOD_MS (20) /* how often the main loop repeats - see Delay_Ms() at the bottom of it */
+
+/* How long the channel LEDs keep showing the last scan's VU meter before
+ * blanking - see vu_meter_off_in_ms in the main loop. */
+#define VU_METER_DISPLAY_S (5)
 
 /* How often the dummy-load gate (PA3/T1) toggles, driven by TIM3 - see
  * Dummy_Load_Timer_Init()/TIM3_IRQHandler(). 16-bit ARR at a 1ms tick caps
@@ -180,13 +200,20 @@ static const uint8_t channel_to_x[NUM_CHANNELS] = {
     13, /* BAT.CH8 */
     12, /* BAT.CH9 */
 };
-#define MUX_Y_BAT_MON (1) /* CH446Q Y1 = BAT_MON, feeds the buffer op-amp (U3) -> PA0 */
+#define MUX_Y_BAT_MON  (1) /* CH446Q Y1 = BAT_MON, feeds the buffer op-amp (U3) -> PA0 */
+#define MUX_Y_CHARGER  (0) /* CH446Q Y0 = charger output, see Mux_Connect_Charger() */
 
 static uint16_t channel_mv[NUM_CHANNELS];
 
 /* Set by EXTI7_0_IRQHandler() on a debounced user-button press; consumed
  * (and cleared) by the main loop, which then runs the channel scan. */
 static volatile uint8_t g_scan_requested = 0;
+
+/* Milliseconds left before the channel LEDs blank (Clear_Channel_LEDs()),
+ * counted down by MAIN_LOOP_PERIOD_MS per main-loop iteration; 0 means
+ * already blanked/inactive. Reset to VU_METER_DISPLAY_S*1000 every time
+ * Run_Channel_Scan() finishes. */
+static uint32_t vu_meter_off_in_ms = 0;
 
 /* -----------------------------------------------------------------------
  * WS2812 LED driver (SPI1 + DMA, PA7)
@@ -329,6 +356,16 @@ static void Set_Channel_VU_Meter(uint8_t channel, uint16_t mv)
     {
         int idx = (channel * LEDS_PER_GROUP) + i;
         leds[idx] = (i < level) ? color : (ws2812b_color_t){0};
+    }
+}
+
+/* Blanks every channel's VU-meter LEDs (not the STATUS group) - see
+ * vu_meter_off_in_ms in the main loop. */
+static void Clear_Channel_LEDs(void)
+{
+    for (int i = 0; i < STATUS_LED_BASE; i++)
+    {
+        leds[i] = (ws2812b_color_t){0};
     }
 }
 
@@ -569,8 +606,16 @@ static uint8_t Chg_Connected(void)
 
 /* -----------------------------------------------------------------------
  * UART3 (PB3=TX/UART.Rx net, PB4=RX/UART.Tx net), to the program connector
+ * -> bridged transparently to USB_CDC_UART_BRIDGE_PORT, see
+ * Uart_Bridge_Service() and USART3_IRQHandler().
  * -----------------------------------------------------------------------
  */
+
+#define UART_RX_BUF_LEN   256
+#define UART_BRIDGE_CHUNK 64 /* matches the USB-CDC bulk packet size */
+
+static volatile uint8_t uart_rx_buf[UART_RX_BUF_LEN];
+static volatile uint16_t uart_rx_head, uart_rx_tail, uart_rx_count;
 
 static void USART3_Init(uint32_t baudrate)
 {
@@ -580,9 +625,17 @@ static void USART3_Init(uint32_t baudrate)
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_USART3, ENABLE);
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
 
-    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_3 | GPIO_Pin_4;
+    /* PB3 (UART.Rx net -> USART3 TX): driven by the MCU */
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_3;
     GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
     GPIO_InitStructure.GPIO_Mode = GPIO_Mode_AF_PP;
+    GPIO_Init(GPIOB, &GPIO_InitStructure);
+
+    /* PB4 (UART.Tx net -> USART3 RX): sensed by the MCU, pulled up so an
+     * unconnected/floating program connector idles high (UART idle state)
+     * instead of floating and triggering spurious framing noise. */
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_4;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IPU;
     GPIO_Init(GPIOB, &GPIO_InitStructure);
 
     USART_InitStructure.USART_BaudRate = baudrate;
@@ -593,7 +646,43 @@ static void USART3_Init(uint32_t baudrate)
     USART_InitStructure.USART_Mode = USART_Mode_Rx | USART_Mode_Tx;
 
     USART_Init(USART3, &USART_InitStructure);
+    USART_ITConfig(USART3, USART_IT_RXNE, ENABLE);
+    NVIC_EnableIRQ(USART3_IRQn);
     USART_Cmd(USART3, ENABLE);
+}
+
+/* Drains USART3's RX ring (filled by USART3_IRQHandler()) into
+ * USB_CDC_UART_BRIDGE_PORT, and USB_CDC_UART_BRIDGE_PORT's RX into USART3 -
+ * a transparent byte-for-byte bridge, no protocol of its own. Call every
+ * main-loop iteration, same as USB_CDC_Poll(). */
+static void Uart_Bridge_Service(void)
+{
+    uint8_t chunk[UART_BRIDGE_CHUNK];
+    uint16_t n = 0;
+
+    /* UART -> USB */
+    NVIC_DisableIRQ(USART3_IRQn);
+    while (n < sizeof(chunk) && uart_rx_count > 0)
+    {
+        chunk[n++] = uart_rx_buf[uart_rx_tail];
+        uart_rx_tail = (uint16_t)((uart_rx_tail + 1) % UART_RX_BUF_LEN);
+        uart_rx_count--;
+    }
+    NVIC_EnableIRQ(USART3_IRQn);
+
+    if (n > 0)
+    {
+        USB_CDC_Write(USB_CDC_UART_BRIDGE_PORT, chunk, n);
+    }
+
+    /* USB -> UART */
+    uint16_t m = USB_CDC_Read(USB_CDC_UART_BRIDGE_PORT, chunk, sizeof(chunk));
+    for (uint16_t i = 0; i < m; i++)
+    {
+        while (USART_GetFlagStatus(USART3, USART_FLAG_TXE) == RESET)
+            ;
+        USART_SendData(USART3, chunk[i]);
+    }
 }
 
 /* -----------------------------------------------------------------------
@@ -660,15 +749,14 @@ static void Scan_Channel(uint8_t channel)
         case SCAN_STATE_REPORT:
             channel_mv[channel] = mv;
             Set_Channel_VU_Meter(channel, mv);
-            w2812_sync();
 
-            if (USB_CDC_IsOpen())
+            if (USB_CDC_IsOpen(USB_CDC_REPORT_PORT))
             {
                 char line[32];
                 int len = snprintf(line, sizeof(line), "CH%u %u mV\r\n", (unsigned)channel, (unsigned)mv);
                 if (len > 0)
                 {
-                    USB_CDC_Write((uint8_t *)line, (uint16_t)len);
+                    USB_CDC_Write(USB_CDC_REPORT_PORT, (uint8_t *)line, (uint16_t)len);
                 }
             }
             USB_CDC_Poll(); /* flush this channel's report before moving on */
@@ -684,13 +772,34 @@ static void Scan_Channel(uint8_t channel)
     }
 }
 
-/* 9. Sweep every channel in turn. */
+/* After a scan finishes, reconnects every BAT.CHx channel to the charger
+ * output (Y0) so all connected ITEN cells resume charging between scans. */
+static void Mux_Connect_Charger(void)
+{
+    Mux_Reset(); /* 1. disable all outputs */
+    Delay_Ms(MUX_SETTLE_MS); /* 2. wait 10ms */
+
+    for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++)
+    {
+        /* 3+4. connect *and* enable BAT.CH<n> -> Y0: as in Scan_Channel(),
+         * the CH446Q's STB pulse does both atomically per crosspoint. */
+        Mux_Write(channel_to_x[channel], MUX_Y_CHARGER, 1);
+    }
+}
+
+/* 9. Sweep every channel in turn, then resume charging on all of them. */
 static void Run_Channel_Scan(void)
 {
     for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++)
     {
         Scan_Channel(channel);
     }
+
+    Mux_Connect_Charger();
+
+    /* Start (or restart) the VU-meter display timeout - see
+     * vu_meter_off_in_ms's decrement in the main loop. */
+    vu_meter_off_in_ms = VU_METER_DISPLAY_S * 1000;
 }
 
 /* -----------------------------------------------------------------------
@@ -719,6 +828,7 @@ int main(void)
     Dummy_Load_Timer_Init();
     Button_EXTI_Init();
     Mux_GPIO_Init();
+    Mux_Connect_Charger(); /* charge every connected cell by default until the first scan */
     Bat_Mon_ADC_Init();
     USB_CDC_Init();
 
@@ -737,6 +847,7 @@ int main(void)
     while (1)
     {
         USB_CDC_Poll();
+        Uart_Bridge_Service();
 
         if (g_scan_requested)
         {
@@ -749,6 +860,15 @@ int main(void)
             Delay_Ms(BUTTON_DEBOUNCE_MS);
             EXTI_ClearITPendingBit(BUTTON_EXTI_LINE);
             NVIC_EnableIRQ(BUTTON_EXTI_IRQ);
+        }
+
+        if (vu_meter_off_in_ms > 0)
+        {
+            vu_meter_off_in_ms = (vu_meter_off_in_ms > MAIN_LOOP_PERIOD_MS) ? (vu_meter_off_in_ms - MAIN_LOOP_PERIOD_MS) : 0;
+            if (vu_meter_off_in_ms == 0)
+            {
+                Clear_Channel_LEDs();
+            }
         }
 
         if (Chg_Connected())
@@ -765,7 +885,7 @@ int main(void)
         }
 
         w2812_sync();
-        Delay_Ms(20);
+        Delay_Ms(MAIN_LOOP_PERIOD_MS);
     }
 }
 
@@ -799,6 +919,25 @@ void TIM3_IRQHandler(void)
         TIM_ClearITPendingBit(TIM3, TIM_IT_Update);
         GPIO_WriteBit(DUMMY_LOAD_PORT, DUMMY_LOAD_PIN,
                       GPIO_ReadOutputDataBit(DUMMY_LOAD_PORT, DUMMY_LOAD_PIN) ? Bit_RESET : Bit_SET);
+    }
+}
+
+/* UART3 RX (program connector) - queues received bytes for
+ * Uart_Bridge_Service() to forward to USB_CDC_UART_BRIDGE_PORT. */
+void USART3_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+void USART3_IRQHandler(void)
+{
+    if (USART_GetITStatus(USART3, USART_IT_RXNE) != RESET)
+    {
+        uint8_t byte = (uint8_t)USART_ReceiveData(USART3); /* also clears RXNE */
+
+        if (uart_rx_count < UART_RX_BUF_LEN)
+        {
+            uart_rx_buf[uart_rx_head] = byte;
+            uart_rx_head = (uint16_t)((uart_rx_head + 1) % UART_RX_BUF_LEN);
+            uart_rx_count++;
+        }
+        /* else: ring full, drop the byte - USB host isn't draining fast enough */
     }
 }
 

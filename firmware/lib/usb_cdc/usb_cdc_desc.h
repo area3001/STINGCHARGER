@@ -17,13 +17,12 @@ extern "C" {
 #define DEF_USB_PID 0x27DD
 #define DEF_IC_PRG_VER 0x01 /* bcdDevice */
 
-/* Endpoint sizes (full-speed). Only 3 physical endpoints are used: EP0
- * (control), EP1 (interrupt IN, CDC notifications - unused by this driver
- * but required to exist by the descriptor), EP2 (bulk, both directions -
- * see ./README.md's "Endpoint layout" section). */
-#define DEF_USBD_UEP0_SIZE 64
-#define DEF_USBD_ENDP1_SIZE 8   /* interrupt IN (unused) */
-#define DEF_USBD_ENDP2_SIZE 64  /* bulk OUT and bulk IN, both directions */
+/* Endpoint sizes (full-speed), shared by every CDC instance (see
+ * usb_cdc_port_cfg[] in usb_cdc.h for which physical endpoint number each
+ * instance's notification/data endpoints are). */
+#define DEF_USBD_UEP0_SIZE  64
+#define DEF_USBD_NOTIF_SIZE 8  /* interrupt IN (unused by this driver, but required to exist by the CDC-ACM Communications interface descriptor) */
+#define DEF_USBD_DATA_SIZE  64 /* bulk OUT and bulk IN, both directions, shared endpoint number per instance */
 
 #define DEF_USBD_DEVICE_DESC_LEN ((uint8_t)MyDevDescr[0])
 #define DEF_USBD_CONFIG_DESC_LEN ((uint16_t)MyCfgDescr[2] + (uint16_t)(MyCfgDescr[3] << 8))
@@ -31,12 +30,15 @@ extern "C" {
 #define DEF_USBD_MANU_DESC_LEN   ((uint16_t)MyManuInfo[0])
 #define DEF_USBD_PROD_DESC_LEN   ((uint16_t)MyProdInfo[0])
 #define DEF_USBD_SN_DESC_LEN     ((uint16_t)MySerNumInfo[0])
-#define DEF_USBD_INTF_DESC_LEN   ((uint16_t)MyInterfInfo[0])
+#define DEF_USBD_INTF0_DESC_LEN  ((uint16_t)MyInterfInfo0[0])
+#define DEF_USBD_INTF1_DESC_LEN  ((uint16_t)MyInterfInfo1[0])
 
-/* String descriptor index 4: used by both interfaces' iInterface and the
- * IAD's iFunction (see usb_cdc_desc.c) - not one of the standard 3 the
- * generic USB device engine already special-cases. */
-#define DEF_STRING_DESC_INTF 0x04
+/* String descriptor indices 4/5: one per CDC instance, shared by that
+ * instance's Communications interface, Data interface, and IAD iFunction
+ * (see usb_cdc_desc.c) - not among the standard 3 the generic USB device
+ * engine already special-cases. */
+#define DEF_STRING_DESC_INTF0 0x04
+#define DEF_STRING_DESC_INTF1 0x05
 
 /* Serial number: "SC" + the chip's 96-bit factory-programmed unique ID
  * (ESIG_UNIID1..3), as hex - see USB_CDC_GenerateSerialDescriptor(). */
@@ -50,7 +52,8 @@ extern const uint8_t MyCfgDescr[];
 extern const uint8_t MyLangDescr[];
 extern const uint8_t MyManuInfo[];
 extern const uint8_t MyProdInfo[];
-extern const uint8_t MyInterfInfo[];
+extern const uint8_t MyInterfInfo0[];
+extern const uint8_t MyInterfInfo1[];
 extern uint8_t MySerNumInfo[2 + 2 * USB_CDC_SERIAL_CHARS]; /* filled in at Init() - see usb_cdc.c */
 
 /* Fills in MySerNumInfo from the CH32X035's factory-programmed unique ID

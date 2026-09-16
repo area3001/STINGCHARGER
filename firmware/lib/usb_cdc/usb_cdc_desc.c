@@ -1,18 +1,20 @@
 #include "usb_cdc_desc.h"
 
-/* USB descriptors for a single CDC-ACM (virtual COM port) function: an
- * Interface Association Descriptor grouping one Communications interface
- * (0, with an interrupt IN notification endpoint, unused by this driver)
- * and one Data interface (1, bulk OUT + bulk IN sharing endpoint number 2 -
- * see ./README.md's "Endpoint layout"). Adapted from jobitjoseph's
- * CH32X035_USBSerial descriptor layout, with the strings customized for
- * this project. */
+/* USB descriptors for USB_CDC_NUM_INSTANCES CDC-ACM (virtual COM port)
+ * functions sharing one composite device: each is an Interface Association
+ * Descriptor grouping one Communications interface (with an interrupt IN
+ * notification endpoint, unused by this driver) and one Data interface
+ * (bulk OUT + bulk IN sharing one endpoint number - see
+ * usb_cdc.h's usb_cdc_port_cfg[] for which physical endpoint numbers each
+ * instance uses, and ./README.md's "Endpoint layout"). Adapted from
+ * jobitjoseph's CH32X035_USBSerial single-CDC descriptor layout, extended
+ * to multiple CDC functions with the strings customized for this project. */
 
 /* Device Descriptor */
 const uint8_t MyDevDescr[] = {
     0x12,                                               // bLength
     0x01,                                               // bDescriptorType (Device)
-    0x00, 0x02,                                         // bcdUSB 2.00 (required for the IAD below)
+    0x00, 0x02,                                         // bcdUSB 2.00 (required for the IADs below)
     0x00,                                               // bDeviceClass (0: defined at interface level)
     0x00,                                               // bDeviceSubClass
     0x00,                                               // bDeviceProtocol
@@ -26,34 +28,69 @@ const uint8_t MyDevDescr[] = {
     0x01,                                               // bNumConfigurations
 };
 
-/* Configuration Descriptor: 1 config, IAD + 2 interfaces (CDC Comm + CDC Data), 3 endpoints */
+/* Configuration Descriptor: 1 config, 2 CDC-ACM functions (IAD + CDC Comm +
+ * CDC Data each), 4 interfaces, 6 endpoints total.
+ *
+ * Instance 0 (interfaces 0-1): notification on EP1 IN (0x81), data on EP2
+ * (OUT 0x02 / IN 0x82) - unchanged from the single-instance layout.
+ * Instance 1 (interfaces 2-3): notification on EP3 IN (0x83), data on EP5
+ * (OUT 0x05 / IN 0x85).
+ */
 const uint8_t MyCfgDescr[] = {
     /* Configuration descriptor */
-    0x09, 0x02, 0x4B, 0x00, 0x02, 0x01, 0x00, 0x80, 0x32,
+    0x09, 0x02, 0x8D, 0x00, 0x04, 0x01, 0x00, 0x80, 0x32,
 
-    /* Interface Association Descriptor: groups interfaces 0-1 as one CDC-ACM function */
-    0x08, 0x0B, 0x00, 0x02, 0x02, 0x02, 0x01, DEF_STRING_DESC_INTF,
+    /* ---- Instance 0: interfaces 0 (Comm) / 1 (Data) ---- */
+
+    /* Interface Association Descriptor: groups interfaces 0-1 */
+    0x08, 0x0B, 0x00, 0x02, 0x02, 0x02, 0x01, DEF_STRING_DESC_INTF0,
 
     /* Interface 0 (CDC Communications) descriptor */
-    0x09, 0x04, 0x00, 0x00, 0x01, 0x02, 0x02, 0x01, DEF_STRING_DESC_INTF,
+    0x09, 0x04, 0x00, 0x00, 0x01, 0x02, 0x02, 0x01, DEF_STRING_DESC_INTF0,
 
-    /* CDC functional descriptors */
+    /* CDC functional descriptors: Header, Call Management, ACM, Union */
     0x05, 0x24, 0x00, 0x10, 0x01,
-    0x05, 0x24, 0x01, 0x00, 0x00,
+    0x05, 0x24, 0x01, 0x00, 0x01, /* bDataInterface = 1 */
     0x04, 0x24, 0x02, 0x02,
-    0x05, 0x24, 0x06, 0x00, 0x01,
+    0x05, 0x24, 0x06, 0x00, 0x01, /* bMasterInterface = 0, bSlaveInterface0 = 1 */
 
     /* Endpoint 1: interrupt IN (notifications, not used by this driver) */
-    0x07, 0x05, 0x81, 0x03, (uint8_t)DEF_USBD_ENDP1_SIZE, (uint8_t)(DEF_USBD_ENDP1_SIZE >> 8), 0x01,
+    0x07, 0x05, 0x81, 0x03, (uint8_t)DEF_USBD_NOTIF_SIZE, (uint8_t)(DEF_USBD_NOTIF_SIZE >> 8), 0x01,
 
     /* Interface 1 (CDC Data) descriptor */
-    0x09, 0x04, 0x01, 0x00, 0x02, 0x0A, 0x00, 0x00, DEF_STRING_DESC_INTF,
+    0x09, 0x04, 0x01, 0x00, 0x02, 0x0A, 0x00, 0x00, DEF_STRING_DESC_INTF0,
 
     /* Endpoint 2: bulk OUT (host -> device) */
-    0x07, 0x05, 0x02, 0x02, (uint8_t)DEF_USBD_ENDP2_SIZE, (uint8_t)(DEF_USBD_ENDP2_SIZE >> 8), 0x00,
+    0x07, 0x05, 0x02, 0x02, (uint8_t)DEF_USBD_DATA_SIZE, (uint8_t)(DEF_USBD_DATA_SIZE >> 8), 0x00,
 
     /* Endpoint 2: bulk IN (device -> host) - same endpoint number, opposite direction */
-    0x07, 0x05, 0x82, 0x02, (uint8_t)DEF_USBD_ENDP2_SIZE, (uint8_t)(DEF_USBD_ENDP2_SIZE >> 8), 0x00,
+    0x07, 0x05, 0x82, 0x02, (uint8_t)DEF_USBD_DATA_SIZE, (uint8_t)(DEF_USBD_DATA_SIZE >> 8), 0x00,
+
+    /* ---- Instance 1: interfaces 2 (Comm) / 3 (Data) ---- */
+
+    /* Interface Association Descriptor: groups interfaces 2-3 */
+    0x08, 0x0B, 0x02, 0x02, 0x02, 0x02, 0x01, DEF_STRING_DESC_INTF1,
+
+    /* Interface 2 (CDC Communications) descriptor */
+    0x09, 0x04, 0x02, 0x00, 0x01, 0x02, 0x02, 0x01, DEF_STRING_DESC_INTF1,
+
+    /* CDC functional descriptors: Header, Call Management, ACM, Union */
+    0x05, 0x24, 0x00, 0x10, 0x01,
+    0x05, 0x24, 0x01, 0x00, 0x03, /* bDataInterface = 3 */
+    0x04, 0x24, 0x02, 0x02,
+    0x05, 0x24, 0x06, 0x02, 0x03, /* bMasterInterface = 2, bSlaveInterface0 = 3 */
+
+    /* Endpoint 3: interrupt IN (notifications, not used by this driver) */
+    0x07, 0x05, 0x83, 0x03, (uint8_t)DEF_USBD_NOTIF_SIZE, (uint8_t)(DEF_USBD_NOTIF_SIZE >> 8), 0x01,
+
+    /* Interface 3 (CDC Data) descriptor */
+    0x09, 0x04, 0x03, 0x00, 0x02, 0x0A, 0x00, 0x00, DEF_STRING_DESC_INTF1,
+
+    /* Endpoint 5: bulk OUT (host -> device) */
+    0x07, 0x05, 0x05, 0x02, (uint8_t)DEF_USBD_DATA_SIZE, (uint8_t)(DEF_USBD_DATA_SIZE >> 8), 0x00,
+
+    /* Endpoint 5: bulk IN (device -> host) - same endpoint number, opposite direction */
+    0x07, 0x05, 0x85, 0x02, (uint8_t)DEF_USBD_DATA_SIZE, (uint8_t)(DEF_USBD_DATA_SIZE >> 8), 0x00,
 };
 
 /* Language Descriptor: US English */
@@ -74,16 +111,26 @@ const uint8_t MyProdInfo[] = {
     'C', 0, 'D', 0, 'C', 0,
 };
 
-/* Interface string (index 4, used by the IAD and both interfaces): "CDC Serial" */
-const uint8_t MyInterfInfo[] = {
-    0x16, 0x03,
-    'C', 0, 'D', 0, 'C', 0, ' ', 0, 'S', 0, 'e', 0, 'r', 0, 'i', 0, 'a', 0, 'l', 0,
+/* Interface string, instance 0 (index 4, used by its IAD and both
+ * interfaces): "CDC Serial 0" */
+const uint8_t MyInterfInfo0[] = {
+    0x1A, 0x03,
+    'C', 0, 'D', 0, 'C', 0, ' ', 0, 'S', 0, 'e', 0, 'r', 0, 'i', 0, 'a', 0, 'l', 0, ' ', 0, '0', 0,
+};
+
+/* Interface string, instance 1 (index 5, used by its IAD and both
+ * interfaces): "CDC Serial 1" */
+const uint8_t MyInterfInfo1[] = {
+    0x1A, 0x03,
+    'C', 0, 'D', 0, 'C', 0, ' ', 0, 'S', 0, 'e', 0, 'r', 0, 'i', 0, 'a', 0, 'l', 0, ' ', 0, '1', 0,
 };
 
 /* Serial number string: "SC" + the chip's 96-bit unique ID, as hex - filled
  * in by USB_CDC_GenerateSerialDescriptor(), not at compile time (each chip
  * has a different ID). Zero-initialized here only so bLength/bDescriptorType
- * have sane values before that runs. */
+ * have sane values before that runs. Shared by both CDC instances, same as
+ * the manufacturer/product strings - they're one composite device, not two
+ * independent ones. */
 uint8_t MySerNumInfo[2 + 2 * USB_CDC_SERIAL_CHARS] = {
     (uint8_t)(2 + 2 * USB_CDC_SERIAL_CHARS),
     0x03,
