@@ -164,8 +164,20 @@ static void Dummy_Load_Update(void);
  * buffer op-amp, U3) run off the +2V7 rail (U1, XC6206P272MR), so neither
  * the battery voltage nor the ADC input ever exceeds that - hence VREF also
  * being 2700mV, not the 5V USB/VBUS rail.
- * TODO: not yet verified against real hardware (ADC reference accuracy,
- * U3's actual gain).
+ * Partly verified since. U3 is a single SOT-23-5 op-amp wired unity-gain, so
+ * there is no gain to characterise, and a Fluke 179 on TP6 read the rail at
+ * 2.704 V moving at most 3 mV - within 0.15 % of the 2700 assumed here, with no
+ * load on the charge path.
+ *
+ * What remains open is structural rather than a calibration: the reference IS
+ * the rail being measured against, so the ADC cannot see its own reference
+ * move. Cell readings come out high exactly when the rail sags, and the sag is
+ * real - healthy cells sit 21-51 mV low whenever another channel draws. Reading
+ * the internal bandgap on ADC channel 15 would fix it, with two caveats: the
+ * part-to-part spread is +/-3.3 %, larger than the sag it would correct, so it
+ * needs calibrating per part against a meter; and channel 15 does not exist on
+ * parts whose lot number ends with 0 as the fifth-to-last digit, so its
+ * availability has to be detected rather than assumed.
  */
 /* "Empty" is 1100, not the datasheet's 1.5 V. The ITEN cells spec a 1.5-2.7 V
  * charge-discharge range, but the InPlay IN100 runs down to 1.1 V and a tag
