@@ -1,7 +1,7 @@
 {
     "name": "ch446q",
     "version": "0.1.0",
-    "description": "CH446Q analog crosspoint mux driver for Sting Charger. Bit-bangs MUX.DAT/MUX.CS-CK (PC18/PC19) from the main CPU - the default, and the backend verified on hardware. A PIOC-coprocessor backend also exists, selected by omitting -DCH446Q_BITBANG, but it does not boot.",
+    "description": "CH446Q analog crosspoint mux driver for Sting Charger. Bit-bangs MUX.DAT/MUX.CS-CK (PC18/PC19) from the main CPU by default. A PIOC-coprocessor backend is also available and is faster with deterministic timing; both are verified on hardware. PIOC requires RAM capped at 16K - see the release_pioc environment.",
     "keywords": [
         "ch446q",
         "ch32x035",

@@ -71,7 +71,7 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
   bits in the conventional order for this class of crosspoint switch
   (X3..X0, Y2..Y0, then a data bit, MSB first, latched by a STB pulse), but
   this has not been checked against a CH446Q timing diagram or with a logic
-  analyzer. Two, both equally unverified, implementations live side by side
+  analyzer. Two implementations live side by side, both since verified
   in the `ch446q` library (`lib/ch446q/src/ch446q.c`) and are selected at
   compile time (see `lib/ch446q/inc/ch446q.h`): by default DAT/CS-CK
   (PC18/PC19) are shifted out via the CH32X035's PIOC coprocessor (see

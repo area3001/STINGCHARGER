@@ -11,7 +11,8 @@ compile time with the `CH446Q_BITBANG` build flag (see
   GPIOs from the main CPU. **Verified on hardware** - see "Status".
 * **PIOC-based.** Shifts the same bits out using the CH32X035's PIOC
   coprocessor, the way WCH's own `PIOC_IIC` example implements I2C on top
-  of PIOC. **This backend does not boot** - see "Status".
+  of PIOC. **Faster and deterministic**, and verified - but it requires RAM
+  capped at 16K, so build `release_pioc`. See "Status".
 
 ## Why PIOC fits here
 
