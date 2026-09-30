@@ -7,13 +7,11 @@ Charger. Public API: `inc/ch446q.h`
 compile time with the `CH446Q_BITBANG` build flag (see
 `../../platformio.ini`) via inline `#if defined(CH446Q_BITBANG)`:
 
-* **PIOC-based (default).** Shifts DAT/CS-CK bits out using the CH32X035's
-  PIOC coprocessor instead of bit-banging them on the main CPU, the same
-  way WCH's own `PIOC_IIC` example implements I2C on top of PIOC.
-* **Bit-banged fallback.** Toggles the same two pins (PC18/PC19) as plain
-  GPIOs from the main CPU. Use this if the PIOC driver doesn't behave - it
-  hasn't been checked against a CH446Q timing diagram or tested on real
-  hardware either, see "Status" below.
+* **Bit-banged (the default).** Toggles DAT/CS-CK (PC18/PC19) as plain
+  GPIOs from the main CPU. **Verified on hardware** - see "Status".
+* **PIOC-based.** Shifts the same bits out using the CH32X035's PIOC
+  coprocessor, the way WCH's own `PIOC_IIC` example implements I2C on top
+  of PIOC. **This backend does not boot** - see "Status".
 
 ## Why PIOC fits here
 
@@ -73,12 +71,53 @@ inspecting `ch446q_pioc.LST`/`.BIN` without a full firmware build.
 
 ## Status
 
-**Assembles and builds cleanly, but not verified on hardware.** The
-generated code builds with no warnings under `pio run` and the RISC8B
-opcodes were spot-checked by hand against `ch446q_pioc.LST`, but - like the
-bit-banged backend (see `../../README.md`'s open questions) - none of this
-has been checked against a CH446Q timing diagram or tested on real
-hardware. Do that (ideally with a logic analyzer on DAT/CS-CK/STB) before
-relying on it. If the PIOC backend doesn't behave, adding
-`-DCH446Q_BITBANG` to an environment's `build_flags` in
-`../../platformio.ini` switches to the bit-banged fallback instead.
+Both backends were taken to a board with a logic analyser on
+`MUX.RST`/`MUX.DAT`/`MUX.CS-CK`/`MUX.STB` on 30 Sep 2026. That is the test
+this section used to ask for, and the two came out very differently.
+
+**The bit-banged backend is verified.** 38 crosspoint writes were captured
+across a boot scan and five commands, and every one of them is exactly
+seven clock pulses with the switch state presented on DAT and held across
+the `STB` pulse rather than clocked as an eighth bit - which is what
+CH446DS1 section 5 requires. Write counts matched the commands exactly
+(1, 1, 10, 6 for a `MEAS`, 10), and `PING` produced no mux activity at all.
+
+**The PIOC backend does not boot.** A board flashed with it verifies on
+write, then enumerates no USB and drives *no edges at all* on the mux
+lines. Nothing on those four lines ever moves. Since a merely mis-shifting
+coprocessor would still produce edges, the core is not executing this
+program at all - the fault is in startup or code loading, not in the wire
+protocol below.
+
+The failure was invisible because `Ch446q_Write()` waited on `RB_INT_REQ`
+with no timeout, so the first write spins forever, before USB comes up: the
+board looks bricked and has no port to ask. That wait is now bounded (1 ms,
+against an expected ~21 us), which does not fix the backend but does turn
+the hang into a write that visibly does nothing.
+
+**Do not use this backend.** `platformio.ini` therefore defaults to
+`-DCH446Q_BITBANG`; removing it selects PIOC and produces a board that does
+not start.
+
+Diagnosing it is tractable, and three plausible causes have already been
+eliminated by comparison against WCH's own `PIOC_IIC` example and the
+RISC8B manual (both in `openwch/ch32x035` under `EVT/EXAM/PIOC/`):
+
+* **The startup sequence is not the fault.** `Ch446q_Init()`'s
+  memcpy/`RB_MST_RESET`/`RB_MST_IO_EN`/`RB_MST_CLK_GATE` order is
+  byte-for-byte what `PIOC_IIC`'s `main.c` does, including asserting reset
+  *after* the code is copied.
+* **The `MOV`/`MOVA` operand order is correct**, despite reading backwards:
+  the manual gives `MOV reg,A` as `A=[reg]` (a read) and `MOVA reg` as
+  `[reg]=A` (a write), so `MOV MUX_BYTE,A` / `MOVA SFR_DATA_EXCH` does load
+  the host's byte into the shift source.
+* **The prologue matches** - same `ORG`/`DW`/`JMP MCU_START`/`DW 0x0FFF`,
+  and `CLK_10`/`DELAY_US` are copied verbatim from the vendor example.
+
+The live difference is the **bit loop**. `PIOC_IIC` synchronises each bit on
+`WAITB WB_PORT_XOR0_1` / `WB_PORT_XOR0_0`, while this program free-runs on
+`CALL DELAY_US`. Whether a free-running loop is legal here, and whether
+`BS SFR_SYS_CFG,SB_INT_REQ` is the sanctioned way to signal completion, are
+the questions to take to `PIOC-EN.pdf` next. Note that *no* edges appear on
+DAT/CS-CK, so whatever is wrong prevents the program from running at all
+rather than corrupting what it shifts.

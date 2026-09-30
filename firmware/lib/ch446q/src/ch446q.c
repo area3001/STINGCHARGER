@@ -111,8 +111,28 @@ void Ch446q_Write(uint8_t x, uint8_t y, uint8_t on)
 
     R8_DATA_REG0 = byte;
     R8_CTRL_WR = 0xFF; /* any value: kick off the shift (PIOC's WAITB WB_DATA_MW_SR_1) */
+
+    /* Bounded wait. The shift is seven bit-times of ~3 us plus overhead, so a
+     * millisecond is two orders of magnitude of headroom.
+     *
+     * This used to be an unbounded `while ((R8_SYS_CFG & RB_INT_REQ) == 0);`,
+     * and that is how this backend's failure went unnoticed: the coprocessor
+     * never runs at all, so the first write from Ch446q_Init()'s caller spins
+     * forever, before USB is up. The board then flashes, verifies, and appears
+     * dead, with nothing on the mux lines and no port to ask. A timeout turns
+     * that into a write that visibly does nothing, which can at least be
+     * debugged. It does NOT fix the backend - see ../../README.md. */
+    int waited = 0;
     while ((R8_SYS_CFG & RB_INT_REQ) == 0)
-        ;
+    {
+        if (++waited > 1000)
+        {
+            /* The shift did not happen, so do not strobe: STB would latch
+             * whatever the CH446Q's shift register happens to hold. */
+            return;
+        }
+        Delay_Us(1);
+    }
     R8_CTRL_RD = 0; /* any value: clear the "done" flag */
 #endif
 

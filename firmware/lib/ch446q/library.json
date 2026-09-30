@@ -1,7 +1,7 @@
 {
     "name": "ch446q",
     "version": "0.1.0",
-    "description": "CH446Q analog crosspoint mux driver for Sting Charger. Shifts MUX.DAT/MUX.CS-CK (PC18/PC19) out via the CH32X035's PIOC coprocessor by default, or by bit-banging the same two pins from the main CPU when built with -DCH446Q_BITBANG.",
+    "description": "CH446Q analog crosspoint mux driver for Sting Charger. Bit-bangs MUX.DAT/MUX.CS-CK (PC18/PC19) from the main CPU - the default, and the backend verified on hardware. A PIOC-coprocessor backend also exists, selected by omitting -DCH446Q_BITBANG, but it does not boot.",
     "keywords": [
         "ch446q",
         "ch32x035",

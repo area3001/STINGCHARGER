@@ -16,12 +16,13 @@ extern "C" {
  * the CH446Q_BITBANG build flag (see platformio.ini) via inline
  * #if defined(CH446Q_BITBANG):
  *
- *   - unset (default): MUX.DAT/MUX.CS-CK (PC18/PC19) are shifted out via
- *     the CH32X035's PIOC coprocessor. See ../README.md.
- *   - defined: MUX.DAT/MUX.CS-CK are bit-banged as plain GPIOs from the
- *     main CPU instead.
+ *   - defined (THE DEFAULT - set in platformio.ini): MUX.DAT/MUX.CS-CK
+ *     (PC18/PC19) are bit-banged as plain GPIOs from the main CPU. This is
+ *     the backend that has been verified on hardware.
+ *   - unset: the same bits are shifted out by the CH32X035's PIOC
+ *     coprocessor. THIS BACKEND DOES NOT BOOT - see ../README.md.
  *
- * Both drive the same wire protocol and claim the same pins.
+ * Both are written to the same wire protocol and claim the same pins.
  */
 
 /* Configures MUX.RST/MUX.STB and MUX.DAT/MUX.CS-CK (PC18/PC19), and starts
