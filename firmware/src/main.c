@@ -168,7 +168,15 @@ static void Dummy_Load_Update(void);
  * U3's actual gain).
  */
 #define BATTERY_MV_EMPTY (1500)
-#define BATTERY_MV_FULL  (2700)
+
+/* "Full" is 2630, not the 2700 rail. A cell on charge never reaches the rail
+ * voltage: measured healthy cells sit 21-51 mV below it whenever another
+ * channel is drawing, because the charge path is shared, and cells coming off
+ * a five-hour charge read 2646-2654 mV. A 2700 threshold therefore means the
+ * green "full" indication can essentially never appear, and never at all while
+ * a neighbouring channel charges. 2630 sits below the observed full range and
+ * above a partially charged cell. */
+#define BATTERY_MV_FULL  (2630)
 #define ADC_VREF_MV      (2700) /* ADC reference = VDD = +2.7V (U1), unity-gain buffer */
 
 typedef struct
