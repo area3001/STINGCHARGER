@@ -19,6 +19,7 @@ project's top-level include/ to its libraries automatically, not src/.
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -35,6 +36,37 @@ def is_bitbang_build():
         if name == "CH446Q_BITBANG":
             return True
     return False
+
+
+def check_pioc_ram_limit():
+    """Refuse to build a PIOC backend whose RAM overlaps the PIOC code area.
+
+    PIOC's program is loaded at PIOC_SRAM_BASE = SRAM_BASE + 0x4000, and the
+    platform's stock CH32X035 script declares the full 20K of RAM. That puts
+    _eusrstack at 0x20005000 and grows the stack straight down through
+    0x20004000, so Ch446q_Init()'s memcpy writes the coprocessor blob into the
+    live stack: the firmware flashes, verifies, and then dies before USB comes
+    up, with nothing on the mux lines and no port to ask. It cost an evening to
+    find, so it fails the build now instead of the board.
+
+    WCH's own PIOC example ships a linker script capped at 16K for this reason.
+    Use the release_pioc / debug_pioc environments, which point at
+    lib/ch446q/Link_CH32X035_pioc.ld.
+    """
+    ld = env.get("LDSCRIPT_PATH")
+    if not ld or not os.path.isfile(ld):
+        return
+    with open(ld) as fh:
+        text = fh.read()
+    m = re.search(r"RAM \(xrw\)\s*:\s*ORIGIN\s*=\s*0x20000000\s*,\s*LENGTH\s*=\s*(\d+)K", text)
+    if m and int(m.group(1)) > 16:
+        raise SystemExit(
+            "\nch446q: refusing to build the PIOC backend with %sK of RAM.\n"
+            "  %s lets the stack run down through PIOC_SRAM_BASE (0x20004000),\n"
+            "  so loading the coprocessor program overwrites it and the board\n"
+            "  dies before USB. Build env release_pioc/debug_pioc instead, or\n"
+            "  cap RAM at 16K.\n" % (m.group(1), ld)
+        )
 
 
 def generate_pioc_inc_header():
@@ -76,5 +108,6 @@ def generate_pioc_inc_header():
 env.Append(CPPPATH=[env["PROJECT_SRC_DIR"]])
 
 if not is_bitbang_build():
+    check_pioc_ram_limit()
     generate_pioc_inc_header()
     env.Append(CPPPATH=[GEN_DIR])

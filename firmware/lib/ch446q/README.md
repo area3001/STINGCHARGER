@@ -71,79 +71,53 @@ inspecting `ch446q_pioc.LST`/`.BIN` without a full firmware build.
 
 ## Status
 
-Both backends were taken to a board with a logic analyser on
-`MUX.RST`/`MUX.DAT`/`MUX.CS-CK`/`MUX.STB` on 30 Sep 2026. That is the test
-this section used to ask for, and the two came out very differently.
+**Both backends are verified on hardware** (30 Sep 2026), with a logic analyser
+on `MUX.RST`/`MUX.DAT`/`MUX.CS-CK`/`MUX.STB` and the same command sequence sent
+to each: `PING`, `CHARGE 001 1`, `CHARGE 001 0`, `CHARGE 3FF 1`, `MEAS 0`,
+`CHARGE 3FF 0`.
 
-**The bit-banged backend is verified.** 38 crosspoint writes were captured
-across a boot scan and five commands, and every one of them is exactly
-seven clock pulses with the switch state presented on DAT and held across
-the `STB` pulse rather than clocked as an eighth bit - which is what
-CH446DS1 section 5 requires. Write counts matched the commands exactly
-(1, 1, 10, 6 for a `MEAS`, 10), and `PING` produced no mux activity at all.
+Both drive the wire protocol CH446DS1 section 5 requires: **every write is
+exactly seven clock pulses**, with the switch state presented on DAT and held
+across the `STB` pulse rather than clocked as an eighth bit. Write counts matched
+the commands exactly on both - 1, 1, 10, 6 for the `MEAS`, 10 - and `PING`
+produced no mux activity at all.
 
-**The PIOC backend does not boot.** A board flashed with it verifies on
-write, then enumerates no USB and drives *no edges at all* on the mux
-lines. Nothing on those four lines ever moves. Since a merely mis-shifting
-coprocessor would still produce edges, the core is not executing this
-program at all - the fault is in startup or code loading, not in the wire
-protocol below.
+| | clock period | |
+|---|---|---|
+| bit-banged | 11.40 us median, 11.04-11.40 spread | varies with what the CPU is doing |
+| PIOC | **3.30 us**, min and median identical | 3.45x faster and deterministic |
 
-The failure was invisible because `Ch446q_Write()` waited on `RB_INT_REQ`
-with no timeout, so the first write spins forever, before USB comes up: the
-board looks bricked and has no port to ask. That wait is now bounded (1 ms,
-against an expected ~21 us), which does not fix the backend but does turn
-the hang into a write that visibly does nothing.
+PIOC is the better backend, which is what it was written for. The bit-banged one
+remains the default because it needs no linker constraint.
 
-**Do not use this backend.** `platformio.ini` therefore defaults to
-`-DCH446Q_BITBANG`; removing it selects PIOC and produces a board that does
-not start.
+### Why PIOC did not boot, and what it cost to find
 
-Diagnosing it is tractable, and three plausible causes have already been
-eliminated by comparison against WCH's own `PIOC_IIC` example and the
-RISC8B manual (both in `openwch/ch32x035` under `EVT/EXAM/PIOC/`):
+A board built with the PIOC backend used to flash, verify, and then enumerate no
+USB and drive no edges at all. The cause was not in this driver, the assembly, or
+the coprocessor handshake:
 
-* **The startup sequence is not the fault.** `Ch446q_Init()`'s
-  memcpy/`RB_MST_RESET`/`RB_MST_IO_EN`/`RB_MST_CLK_GATE` order is
-  byte-for-byte what `PIOC_IIC`'s `main.c` does, including asserting reset
-  *after* the code is copied.
-* **The `MOV`/`MOVA` operand order is correct**, despite reading backwards:
-  the manual gives `MOV reg,A` as `A=[reg]` (a read) and `MOVA reg` as
-  `[reg]=A` (a write), so `MOV MUX_BYTE,A` / `MOVA SFR_DATA_EXCH` does load
-  the host's byte into the shift source.
-* **The prologue matches** - same `ORG`/`DW`/`JMP MCU_START`/`DW 0x0FFF`,
-  and `CLK_10`/`DELAY_US` are copied verbatim from the vendor example.
+**PIOC's program is loaded at `PIOC_SRAM_BASE` = `SRAM_BASE + 0x4000`, and the
+platform's stock CH32X035 linker script declares the full 20K of RAM.** That puts
+`_eusrstack` at `0x20005000` and grows the stack down through `0x20004000`, so
+`Ch446q_Init()`'s `memcpy` wrote the coprocessor blob straight into the live
+stack. The firmware died before `main()` got as far as USB. WCH's own PIOC
+example ships a linker script capped at 16K for precisely this reason.
 
-* **The assembler is not the fault.** `risc8b_asm.py` reproduces WCH's
-  shipped `PIOC_IIC.BIN` byte-for-byte, all 980 bytes, from their own
-  source. (It does have one limitation, found doing that: it cannot parse a
-  label alone on its own line. No program here has one.)
-* **`BS SFR_SYS_CFG,SB_INT_REQ` is the right completion signal** - it is
-  what `PIOC_IIC` and `RGB1W` both use.
-* **The USB stack is not being excluded from the build.** Both backends link
-  identical symbol sets: 265 symbols, 37 of them USB/CDC, no difference. The
-  missing enumeration is a runtime hang, not a link-time omission.
+Capping RAM at 16K fixes it. `lib/ch446q/Link_CH32X035_pioc.ld` does that, the
+`release_pioc`/`debug_pioc` environments select it, and `extra_script.py` now
+**fails the build** rather than let a PIOC backend link against an overlapping
+RAM region again. A bit-banged build touches none of that area and keeps all 20K.
 
-One real bug was found and fixed along the way. `SFR_PORT_DIR` is 1 for
-output and 0 for input - `PIOC-EN.pdf` 5.8 says "the default direction after
-reset is input", and `RGB1W.ASM` annotates `BS` as `;LOW` (driving) against
-`BC` as `;PULLUP`. `MCU_START` used `BC` on both direction bits while its
-comment claimed push-pull output, so the program ran with IO0/IO1 as inputs
-and drove nothing. **Fixing it does not make the backend boot**, so it was
-not the whole story, but it would have produced a silent no-op even once the
-hang is solved.
+Things that were investigated and were *not* the fault, recorded so nobody
+repeats them: the startup sequence is byte-for-byte WCH's own; `MOV`/`MOVA`
+operand order is correct despite reading backwards (`MOV reg,A` is a read);
+`risc8b_asm.py` reproduces WCH's shipped `PIOC_IIC.BIN` byte-for-byte from their
+source; `BS SFR_SYS_CFG,SB_INT_REQ` is the signal both vendor examples use;
+arming `PIOC_IRQn` instead of polling changes nothing; and both backends link
+identical symbol sets, so the USB stack was never being excluded.
 
-**Two leads remain, both differences from the vendor example:**
+One genuine bug was found along the way and is fixed: `SFR_PORT_DIR` is 1 for
+output and 0 for input, and `MCU_START` used `BC` on both direction bits while
+its comment claimed push-pull output, so the program would have run with
+IO0/IO1 as inputs and driven nothing.
 
-1. **WCH enable the PIOC interrupt and we do not.** `PIOC_INIT()` calls
-   `NVIC_EnableIRQ(PIOC_IRQn)` and handles completion in `PIOC_IRQHandler`;
-   `Ch446q_Write()` instead polls `R8_SYS_CFG & RB_INT_REQ` with the
-   interrupt never armed. If that status bit only becomes visible to the
-   master when the interrupt path is enabled, polling would never see it -
-   which is exactly the observed hang.
-2. **We enable a clock they do not.** `Ch446q_Init()` calls
-   `RCC_AHBPeriphClockCmd(RCC_AHBPeriph_IO2W, ENABLE)`, which appears
-   nowhere in `PIOC_IIC`. Their GPIO configuration is otherwise identical to
-   ours line for line.
-
-Each is one flash to test.
