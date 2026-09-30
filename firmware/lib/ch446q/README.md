@@ -7,12 +7,12 @@ Charger. Public API: `inc/ch446q.h`
 compile time with the `CH446Q_BITBANG` build flag (see
 `../../platformio.ini`) via inline `#if defined(CH446Q_BITBANG)`:
 
-* **Bit-banged (the default).** Toggles DAT/CS-CK (PC18/PC19) as plain
-  GPIOs from the main CPU. **Verified on hardware** - see "Status".
+* **Bit-banged.** Toggles DAT/CS-CK (PC18/PC19) as plain GPIOs from the main
+  CPU. Verified on hardware; select it with `release_bitbang`/`debug_bitbang`.
 * **PIOC-based.** Shifts the same bits out using the CH32X035's PIOC
   coprocessor, the way WCH's own `PIOC_IIC` example implements I2C on top
-  of PIOC. **Faster and deterministic**, and verified - but it requires RAM
-  capped at 16K, so build `release_pioc`. See "Status".
+  of PIOC. **Faster, deterministic, and the default.** Requires RAM capped at
+  16K, which the `release`/`debug` environments do. See "Status".
 
 ## Why PIOC fits here
 
@@ -88,8 +88,10 @@ produced no mux activity at all.
 | bit-banged | 11.40 us median, 11.04-11.40 spread | varies with what the CPU is doing |
 | PIOC | **3.30 us**, min and median identical | 3.45x faster and deterministic |
 
-PIOC is the better backend, which is what it was written for. The bit-banged one
-remains the default because it needs no linker constraint.
+PIOC is the better backend, which is what it was written for, and it is now the
+default: `release` and `debug` select it and cap RAM at 16K. The bit-banged one
+stays available as `release_bitbang`/`debug_bitbang`, needs no linker constraint,
+and keeps all 20K.
 
 ### Why PIOC did not boot, and what it cost to find
 
@@ -105,7 +107,7 @@ stack. The firmware died before `main()` got as far as USB. WCH's own PIOC
 example ships a linker script capped at 16K for precisely this reason.
 
 Capping RAM at 16K fixes it. `lib/ch446q/Link_CH32X035_pioc.ld` does that, the
-`release_pioc`/`debug_pioc` environments select it, and `extra_script.py` now
+`release`/`debug` environments select it, and `extra_script.py` now
 **fails the build** rather than let a PIOC backend link against an overlapping
 RAM region again. A bit-banged build touches none of that area and keeps all 20K.
 

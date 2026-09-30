@@ -19,10 +19,10 @@ extern "C" {
  *   - defined (THE DEFAULT - set in platformio.ini): MUX.DAT/MUX.CS-CK
  *     (PC18/PC19) are bit-banged as plain GPIOs from the main CPU. This is
  *     the backend that has been verified on hardware.
- *   - unset: the same bits are shifted out by the CH32X035's PIOC
+ *   - unset (THE DEFAULT): the same bits are shifted out by the CH32X035's PIOC
  *     coprocessor - faster, and with deterministic timing. Also verified on
  *     hardware, but only when built with RAM capped at 16K so the stack cannot
- *     reach the PIOC code area; use the release_pioc/debug_pioc environments.
+ *     reach the PIOC code area; this is what the release/debug environments do.
  *     See ../README.md.
  *
  * Both are written to the same wire protocol and claim the same pins.
