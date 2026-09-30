@@ -267,6 +267,35 @@ static const uint8_t channel_to_x[NUM_CHANNELS] = {
  * on the X side; a revision that gives the drain its own output should point this
  * at it and leave EXT_MON as the pure observation point it was meant to be. */
 #define MUX_Y_DRAIN   MUX_Y_EXT_MON
+/* KNOWN TOO SHORT, AND LENGTHENING IT IS NOT THE FIX. Measured 30 Sep 2026 on a
+ * three-cell sheet in a ten-channel board, so seven channels were empty:
+ *
+ *   - The discharge curve of an empty X node through the 100k on EXT_MON does
+ *     not reach its ~40 mV floor until about 5 ms. At 50 us nothing discharges.
+ *   - An empty channel reports a REPRODUCIBLE 0.605 of whatever cell was
+ *     measured before it (1487 mV after a 2457 mV cell, three times running),
+ *     and decays when read repeatedly with no cell between. That is charge
+ *     sharing with the BAT_MON bus, which is shared by every channel and which
+ *     an empty, high-impedance channel cannot overwrite. There is no voltage on
+ *     those channels at all; the reading belongs to the instrument.
+ *   - Raising this to 10 ms does not fix it: the drain pulls the X node while it
+ *     is disconnected from Y1, so Y1 keeps the previous reading and they simply
+ *     share charge when connected.
+ *   - Draining with BAT_MON already connected makes it WORSE, monotonically with
+ *     drain time: the empty-channel floor went 23 mV (50 us, X alone) -> 460 mV
+ *     (50 us, bus connected) -> 2117 mV (10 ms, bus connected). Something on Y1
+ *     sources current into the node, and nothing in this source explains what.
+ *
+ * Draining X on its own does work when held long enough - MONITOR on an empty
+ * channel for 3 s took it from 1458 mV to 11 mV - so the resistor and the path
+ * are fine. The unexplained part is the interaction with Y1.
+ *
+ * DO NOT change this constant or the drain ordering without first metering what
+ * P1's two pins connect to and what sits on the BAT_MON net at U3's input. Four
+ * variants were tried blind and three made it worse.
+ *
+ * The lab's own firmware uses 10 ms and does not show the artefact, but its
+ * sheets populate every channel, which hides it regardless. */
 #define NODE_DRAIN_US (50)
 
 static uint16_t channel_mv[NUM_CHANNELS];

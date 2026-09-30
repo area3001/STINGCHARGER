@@ -32,6 +32,25 @@ Sting Charger is a 10-channel battery charger/monitor controller:
   of needing its own UART adapter) - see `lib/usb_cdc/README.md` and
   "UART <-> USB bridge" below.
 
+### Known: an unpopulated channel reports an artefact, not a voltage
+
+On a partly populated sheet, empty channels do not read zero. They report a
+reproducible fraction - measured 0.605 - of whatever channel was measured before
+them, decaying when read repeatedly. The cause is the `BAT_MON` bus: it is shared
+by every channel, holds the previous reading, and an empty channel is too
+high-impedance to overwrite it.
+
+The drain that is supposed to prevent this is ineffective as it stands. See the
+comment on `NODE_DRAIN_US` in `src/main.c` for what was measured, which four
+variants were tried, and why three of them made it worse. **It needs a meter on
+P1 and on the `BAT_MON` net before anyone changes it again.**
+
+Consequences worth knowing meanwhile: the button scan and the VU meter show these
+artefacts as cell states, so an empty position can light up; and repeated presses
+can raise the readings, because the charger is reconnected between scans. A fully
+populated sheet hides all of it, since every channel then has a cell to drive the
+bus.
+
 ### Status
 
 This is a firmware **skeleton**, not a finished charger implementation. The
