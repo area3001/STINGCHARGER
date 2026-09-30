@@ -27,8 +27,8 @@ analyzer or at least a serial terminal before relying on it.
 - `usb_cdc_desc.c`/`.h` - USB descriptors: one Interface Association
   Descriptor per CDC instance, each grouping a CDC-ACM Communications +
   Data interface pair, VID/PID `0x16C0`/`0x27DD` (see "VID/PID" below),
-  strings branded "Sting Charger" ("CDC Serial 0"/"CDC Serial 1" per
-  instance). The serial number string is unique per chip, shared by both
+  strings branded "Sting Charger" ("config" for instance 0, "prog" for
+  instance 1). The serial number string is unique per chip, shared by both
   instances (they're one composite device) - see "Per-chip serial number".
 
 ## Multiple CDC instances

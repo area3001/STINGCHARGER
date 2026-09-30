@@ -45,7 +45,12 @@ void Ch446q_Init(void)
     GPIO_InitStructure.GPIO_Pin = MUX_RST_PIN | MUX_STB_PIN;
     GPIO_Init(MUX_RST_PORT, &GPIO_InitStructure);
 
-    GPIO_WriteBit(MUX_RST_PORT, MUX_RST_PIN, Bit_SET);
+    /* RST is ACTIVE HIGH, so it idles LOW. CH446DS1: "When RST inputs high
+     * level, ACT signal will be ignored and all latches will always be reset
+     * to 0." MUX.RST runs straight from PA1 to U2 with no inverter, so idling
+     * it high - as this used to - holds the chip in reset and every write is
+     * silently ignored. */
+    GPIO_WriteBit(MUX_RST_PORT, MUX_RST_PIN, Bit_RESET);
     GPIO_WriteBit(MUX_STB_PORT, MUX_STB_PIN, Bit_RESET);
 
     /* PC18/PC19 default to the DIO/DCK debug interface; free them for
@@ -69,12 +74,13 @@ void Ch446q_Init(void)
 #endif
 }
 
-/* Clear every crosspoint (all channels disconnected). */
+/* Clear every crosspoint (all channels disconnected): a HIGH pulse on the
+ * active-high RST, then back to its low idle - see Ch446q_Init(). */
 void Ch446q_Reset(void)
 {
-    GPIO_WriteBit(MUX_RST_PORT, MUX_RST_PIN, Bit_RESET);
-    Delay_Us(10);
     GPIO_WriteBit(MUX_RST_PORT, MUX_RST_PIN, Bit_SET);
+    Delay_Us(10);
+    GPIO_WriteBit(MUX_RST_PORT, MUX_RST_PIN, Bit_RESET);
     Delay_Us(10);
 }
 

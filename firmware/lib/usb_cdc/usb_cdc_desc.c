@@ -112,17 +112,18 @@ const uint8_t MyProdInfo[] = {
 };
 
 /* Interface string, instance 0 (index 4, used by its IAD and both
- * interfaces): "CDC Serial 0" */
+ * interfaces): "config" - the host command protocol, see PROTOCOL.md */
 const uint8_t MyInterfInfo0[] = {
-    0x1A, 0x03,
-    'C', 0, 'D', 0, 'C', 0, ' ', 0, 'S', 0, 'e', 0, 'r', 0, 'i', 0, 'a', 0, 'l', 0, ' ', 0, '0', 0,
+    0x0E, 0x03,
+    'c', 0, 'o', 0, 'n', 0, 'f', 0, 'i', 0, 'g', 0,
 };
 
 /* Interface string, instance 1 (index 5, used by its IAD and both
- * interfaces): "CDC Serial 1" */
+ * interfaces): "prog" - the transparent bridge to the program connector's
+ * UART */
 const uint8_t MyInterfInfo1[] = {
-    0x1A, 0x03,
-    'C', 0, 'D', 0, 'C', 0, ' ', 0, 'S', 0, 'e', 0, 'r', 0, 'i', 0, 'a', 0, 'l', 0, ' ', 0, '1', 0,
+    0x0A, 0x03,
+    'p', 0, 'r', 0, 'o', 0, 'g', 0,
 };
 
 /* Serial number string: "SC" + the chip's 96-bit unique ID, as hex - filled

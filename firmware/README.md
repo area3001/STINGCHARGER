@@ -11,19 +11,9 @@ Sting Charger is a 10-channel battery charger/monitor controller:
   (`BAT.CH0`..`BAT.CH9`, from the battery connector P2) down to a single
   ADC input (`BAT_MON` -> a unity-gain buffer op-amp, U3 -> `PA0`), so the
   MCU can read each channel's voltage one at a time.
-* 33 WS2812-style RGB LEDs on one chain (`LED.DATA`, `PA7`): 3 per battery
-  channel plus 3 for an overall status indicator - **eleven groups of three, not
-  ten.** The status group is last in the array (`STATUS_LED_BASE` = 30) but
-  appears **first** on the board, so reading the display left to right gives
-  `[STATUS] [CH9=beacon 1] [CH8=beacon 2] ... [CH0=beacon 10]`.
-
-  Worth stating because it is an easy and expensive mistake: the status group
-  shows **solid green whenever a battery pack is connected** (blue for a
-  programmer, off for neither), and it does that from the moment a sheet is
-  plugged in, before any scan. Counting it as the first channel therefore makes
-  every column read one beacon out, and makes an apparently full cell appear at a
-  position that may be empty. It is not a measurement and no threshold or drain
-  setting affects it.
+* 33 WS2812-style RGB LEDs on one chain (`LED.DATA`, `PA7`): the first 3
+  are an overall status indicator, then 3 per battery channel in reverse
+  order: CH9 is LEDs 3-5 and CH0 is LEDs 30-32.
 * A user button (SW1, `PA4`) that triggers a scan of all 10 channels on
   each press - see "Channel scan" below.
 * T1 + a 470R resistor bank: a MOSFET-switched "dummy load" for
@@ -35,32 +25,39 @@ Sting Charger is a 10-channel battery charger/monitor controller:
   (`EN0`..`EN9`) intended to gate charging on a separate board.
 * A USB-C connector (J1) wired to the MCU's native USB pins for power, ISP
   flashing (see "Flashing" below), and a USB-CDC (virtual COM port) driver
-  (`lib/usb_cdc/`) exposing two virtual COM ports: one carries a
+  (`lib/usb_cdc/`) exposing two virtual COM ports: one, named `config`, carries a
   request/response host command protocol (measure/enable/charge/monitor a
   channel, plus the channel-scan results) - see "Host command protocol"
-  below - the other is a transparent byte-for-byte bridge to USART3/P3 (so
+  below - the other, named `prog`, is a transparent byte-for-byte bridge to USART3/P3 (so
   a host can talk to whatever's on the program connector over USB instead
   of needing its own UART adapter) - see `lib/usb_cdc/README.md` and
   "UART <-> USB bridge" below.
 
-### Known: an unpopulated channel reports an artefact, not a voltage
+### Needs re-measuring: empty channels, the drain and presence
 
-On a partly populated sheet, empty channels do not read zero. They report a
-reproducible fraction - measured 0.605 - of whatever channel was measured before
-them, decaying when read repeatedly. The cause is the `BAT_MON` bus: it is shared
-by every channel, holds the previous reading, and an empty channel is too
-high-impedance to overwrite it.
+On a partly populated sheet, empty channels used to report a reproducible
+fraction - measured 0.605 - of whatever channel was measured before them. The
+`BAT_MON` bus is shared by every channel and holds the previous reading, and an
+empty channel is too high-impedance to overwrite it.
 
-The drain that is supposed to prevent this is ineffective as it stands. See the
-comment on `NODE_DRAIN_US` in `src/main.c` for what was measured, which four
-variants were tried, and why three of them made it worse. **It needs a meter on
-P1 and on the `BAT_MON` net before anyone changes it again.**
+Two things have changed since, both taken from the lab firmware, which has run
+them on hardware:
 
-Consequences worth knowing meanwhile: the button scan and the VU meter show these
-artefacts as cell states, so an empty position can light up; and repeated presses
-can raise the readings, because the charger is reconnected between scans. A fully
-populated sheet hides all of it, since every channel then has a cell to drive the
-bus.
+- **`MUX.RST` was idling at the wrong level.** The CH446Q's reset is active
+  high and, per its datasheet, holds every crosspoint open while high. This
+  driver idled it high. It now idles low and pulses high to clear.
+- **The drain now empties `BAT_MON` as well as the channel's node**, for 10 ms,
+  by joining Y1 to Y7 through the unused X0 (`Mux_Drain()`). It runs only if a
+  boot-time probe finds the 100k across P1 (`Drain_Probe()`).
+
+The earlier drain measurements (commit `b32847f`), including one that found this
+very arrangement made things worse, were taken with the reset line wrong. They
+need repeating before either they or this fix are taken to describe the board.
+The quickest check: `MEAS` an empty channel straight after a full one. It should
+read tens of millivolts, not about 60% of the full one.
+
+A fully populated sheet hides all of it, since every channel then has a cell to
+drive the bus.
 
 ### Status
 
@@ -112,7 +109,7 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
   byte-for-byte to USB (see "UART <-> USB bridge"), so whatever protocol
   ends up on the program connector is entirely up to the host and whatever
   it's talking to.
-* **Channel scan blocks the main loop.** The ~200ms button-triggered scan
+* **Channel scan blocks the main loop.** The ~450ms button-triggered scan
   (see "Channel scan") uses the same blocking `Delay_Ms()`/`Delay_Us()` as
   the rest of this firmware; there's no background timer to make it
   non-blocking, so nothing else (status LEDs, USB-CDC RX, the UART bridge,
@@ -154,20 +151,27 @@ Note: per the CH32X035 datasheet, `PC17` (the USB `D_p` line, J1) is the
 ### CH446Q channel mapping
 
 The 10 battery channels are wired to the CH446Q's X inputs in this order
-(read directly off the schematic, not sequential):
+(read directly off the schematic, not sequential).
 
-| Channel | CH446Q X input |
-|-|-|
-| BAT.CH0 | X14 |
-| BAT.CH1 | X15 |
-| BAT.CH2 | X6 |
-| BAT.CH3 | X7 |
-| BAT.CH4 | X8 |
-| BAT.CH5 | X9 |
-| BAT.CH6 | X10 |
-| BAT.CH7 | X11 |
-| BAT.CH8 | X13 |
-| BAT.CH9 | X12 |
+**The schematic's `BAT.CH<n>` names run opposite to the channels.** Channels
+are numbered in the order the cells are used: channel 0 is the first cell
+(beacon 1), charged by `BAT.CH9`; channel 9 is the last (beacon 10), charged by
+`BAT.CH0`. The `EN<n>` names already match: `EN<n>` gates channel `n`. In
+`main.c`, `bat_ch_to_x[]` is indexed by net name and `CHANNEL_X()` does the
+reversal.
+
+| Channel | Schematic net | CH446Q X input |
+|-|-|-|
+| 0 | BAT.CH9 | X12 |
+| 1 | BAT.CH8 | X13 |
+| 2 | BAT.CH7 | X11 |
+| 3 | BAT.CH6 | X10 |
+| 4 | BAT.CH5 | X9 |
+| 5 | BAT.CH4 | X8 |
+| 6 | BAT.CH3 | X7 |
+| 7 | BAT.CH2 | X6 |
+| 8 | BAT.CH1 | X15 |
+| 9 | BAT.CH0 | X14 |
 
 The mux's `Y1` output is `BAT_MON`; `Y0` is the charger output (see
 "Channel scan" - every channel is reconnected there between scans); `Y7`
@@ -188,7 +192,10 @@ any contact bounce.
 For each of the 10 channels, in order:
 
 1. Disable every CH446Q crosspoint (`Ch446q_Reset()`).
-2. Wait `MUX_SETTLE_MS` (10ms, `#define`d in `main.c`).
+2. Wait `MUX_SETTLE_MS` (10ms, `#define`d in `main.c`), then drain the
+   channel's node and `BAT_MON` together through `EXT_MON` (`Y7`) for
+   `DRAIN_MS` (10ms) - `Mux_Drain()`, a no-op if the boot probe found no
+   resistor across P1. See "Needs re-measuring" above.
 3. Connect that channel to `BAT_MON` (`Ch446q_Write()`) - the CH446Q has no
    separate global output-enable, so its `STB` latch pulse both configures
    *and* enables the new crosspoint in the same call.
@@ -202,25 +209,63 @@ For each of the 10 channels, in order:
    `BATTERY_MV_EMPTY` and `BATTERY_MV_FULL`, colored red/yellow/green same
    as before).
 
-Once all 10 channels have been measured, `Run_Channel_Scan()` calls
-`Mux_Connect_Charger()`: disable every crosspoint, wait `MUX_SETTLE_MS`,
-then connect *every* `BAT.CHx` to the charger output (`Y0`) at once (again,
-one `Ch446q_Write()` per channel - configure and enable happen together,
-same as during the scan itself). This is what keeps every connected ITEN cell
-charging between scans, rather than leaving them all disconnected until the
-next button press.
+Before those per-channel measurements, `Rail_Pass()` checks which channels
+hold a cell at all. It reads the bare charge rail through the unused X0, then
+closes each channel onto the rail and `BAT_MON` together: a cell drags that
+node below the bare rail, an empty slot doesn't. A channel counts as present if
+it pulled the rail down by at least `PRESENT_PULLDOWN_COUNTS` (200), or - with
+the drain fitted - measured at least `CELL_PRESENT_MV` (500 mV). The two tests
+cover opposite ends: a flat cell barely registers a voltage but pulls hardest,
+and a full cell barely pulls but reads clearly. Method and thresholds are the
+lab firmware's, measured there, and not yet run in this one.
+
+Once all 10 channels have been measured, `Run_Channel_Scan()` works out
+which tags are still on the sheet (`Panel_First_On_Sheet()`). A sheet starts
+full, and tags come off it one at a time, channel 0 (beacon 1) first and
+channel 9 (beacon 10) last, with none skipped. So the cells still on it are
+always a run from some channel up to 9, and the lowest present channel marks
+where that run starts. Channels below it have been cut. A channel above it
+that isn't present cannot have been cut, so it is a bad contact or a cell gone
+open-circuit, and its three LEDs light red. The result goes out as a `!PANEL`
+event (see `PROTOCOL.md`), and the cut channels are taken off the charger
+(`g_cut_mask`), separately from the host's own `CHARGE` selection. That only
+happens when the boot probe found the drain resistor and at least one cell was
+found: without the drain, a full cell barely registers and would look cut.
+Every scan recomputes it, and plugging a panel in clears it.
+
+Then it calls `Mux_Connect_Charger()`: disable every crosspoint, wait
+`MUX_SETTLE_MS`, then connect every `BAT.CHx` that `g_charge_mask` selects to
+the charger output (`Y0`) (again, one `Ch446q_Write()` per channel -
+configure and enable happen together, same as during the scan itself). This is
+what keeps the cells charging between scans, rather than leaving them all
+disconnected until the next button press.
 
 `Run_Channel_Scan()` also (re)starts a `VU_METER_DISPLAY_S` (5s) countdown
 (`vu_meter_off_in_ms`), decremented by `MAIN_LOOP_PERIOD_MS` on every main
 loop iteration - no separate timer peripheral, since the main loop already
 runs on its own steady ~20ms cadence (`Delay_Ms(MAIN_LOOP_PERIOD_MS)` at the
-bottom of it). When it reaches 0, `Clear_Channel_LEDs()` blanks the 30
-channel LEDs (the 3 STATUS LEDs are unaffected), so the last scan's VU-meter
-reading doesn't stay lit indefinitely. Pressing the button again mid-countdown
-restarts it from `VU_METER_DISPLAY_S` once the new scan finishes.
+bottom of it). When it reaches 0 the 30 channel LEDs go back to showing each
+channel's charge status (`Set_Channel_Charge_Status()`; the 3 STATUS LEDs are
+unaffected), which is also what they show from power-up until the first
+press. Pressing the button again mid-countdown restarts it from
+`VU_METER_DISPLAY_S` once the new scan finishes.
 
-The whole scan (10 channels x ~20ms of settling + sampling each, plus the
-charger-reconnect step) blocks the main loop for roughly 200ms, same as
+The charge status is dim, all three LEDs of a channel alike, and redrawn every
+main-loop pass so a host's `CHARGE` or `MONITOR` shows immediately:
+
+| Colour | Meaning |
+|-|-|
+| blue | connected to the charger output (`Y0`) |
+| purple | connected to the external monitor (`MONITOR`), so off the charger |
+| off | not charging - excluded with `CHARGE <mask> 0`, or cut |
+
+"Charging" here means connected to the charger, which is all the board can
+know: there is no current sense, so a full cell on the rail looks the same as
+one still filling.
+
+The whole scan (the ~120ms presence pass, 10 channels x ~30ms of draining,
+settling and sampling each, plus the charger-reconnect step) blocks the main
+loop for roughly 450ms, same as
 every other mux/ADC/LED operation in this firmware - there's no background
 timer to make the `MUX_SETTLE_MS` waits non-blocking (see "Status"). `main()`
 also calls `Mux_Connect_Charger()` once at startup (right after
@@ -229,17 +274,19 @@ just after the first button press.
 
 ### Host command protocol
 
-`USB_CDC_REPORT_PORT` (`main.c`, instance `0`) carries a line-based
+`USB_CDC_REPORT_PORT` (`main.c`, instance `0`, named `config` on the host)
+carries a line-based
 request/response protocol - a host sends `MEAS`/`ENABLE`/`CHARGE`/`MONITOR`/
 `PING` commands and gets a matching response, and the button-triggered
-channel scan above sends its `!MEAS`/`!SCAN_DONE` results as unsolicited
+channel scan above sends its `!MEAS`/`!PANEL`/`!SCAN_DONE` results as unsolicited
 events on the same port. See [`PROTOCOL.md`](PROTOCOL.md) for the full wire
 format, and [`webapp/`](webapp/) for a browser (Web Serial API) client that
 speaks it - `Protocol_Service()` in `main.c` implements the device side.
 
 ### UART <-> USB bridge
 
-`USB_CDC_UART_BRIDGE_PORT` (`main.c`, currently instance `1`) is bridged
+`USB_CDC_UART_BRIDGE_PORT` (`main.c`, currently instance `1`, named `prog` on
+the host) is bridged
 transparently, byte-for-byte, to USART3/the program connector (P3) - it
 carries no protocol of its own, so a host can talk to whatever's on the
 other end of P3 (e.g. a device being programmed) over USB instead of

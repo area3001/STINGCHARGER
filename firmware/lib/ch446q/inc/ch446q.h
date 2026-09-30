@@ -36,7 +36,8 @@ void Ch446q_Init(void);
  * on: connect/disconnect), then pulses MUX.STB to latch it. */
 void Ch446q_Write(uint8_t x, uint8_t y, uint8_t on);
 
-/* Pulses MUX.RST, clearing every crosspoint (all channels disconnected). */
+/* Pulses MUX.RST high (it is active high and idles low), clearing every
+ * crosspoint (all channels disconnected). */
 void Ch446q_Reset(void);
 
 #ifdef __cplusplus

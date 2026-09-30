@@ -18,8 +18,8 @@
  *     drive the ADC input without loading down the selected battery channel.
  *   - U1 (XC6206P272MR): a 2.7V LDO used only to drive a charger status LED
  *     (D1); it is not consumed by the MCU.
- *   - 33 WS2812-style RGB LEDs on one chain (LED.DATA, PA7): 3 per battery
- *     channel (CH0..CH9) plus 3 for an overall STATUS group.
+ *   - 33 WS2812-style RGB LEDs on one chain (LED.DATA, PA7): 3 for an overall
+ *     STATUS group first, then 3 per battery channel, CH9 down to CH0.
  *   - SW1: the "USER BUTTON" (PA4) that triggers a channel scan - see below.
  *   - T1 + a 470R resistor bank: a MOSFET-switched "dummy load" (schematic
  *     marks this "DUMMY LOAD?" - purpose and exact load current are not
@@ -50,8 +50,9 @@
  * are set as a little VU meter. See Scan_Channel()/Run_Channel_Scan(). Once
  * every channel has been measured, all 10 are reconnected to the charger
  * output (Y0) so charging resumes until the next scan - Mux_Connect_Charger().
- * The VU meter LEDs themselves blank again after VU_METER_DISPLAY_S seconds
- * (vu_meter_off_in_ms in the main loop).
+ * After VU_METER_DISPLAY_S seconds the channel LEDs go back to showing each
+ * channel's charge status (vu_meter_off_in_ms in the main loop,
+ * Set_Channel_Charge_Status()).
  *
  * This firmware currently implements the plumbing for all of the above
  * (mux channel select, ADC read, per-channel/status LED feedback, USB-CDC
@@ -108,7 +109,14 @@
 #define NUM_CHANNELS     (10)
 #define LEDS_PER_GROUP   (3) /* 3 LEDs per battery channel, and 3 for STATUS */
 #define LEDS_NUM         ((NUM_CHANNELS * LEDS_PER_GROUP) + LEDS_PER_GROUP)
-#define STATUS_LED_BASE  (NUM_CHANNELS * LEDS_PER_GROUP) /* first STATUS LED index */
+#define STATUS_LED_BASE  (0)              /* STATUS is the first group on the chain */
+#define CHANNEL_LED_BASE (LEDS_PER_GROUP) /* first channel LED, right after STATUS */
+
+/* LED i (0..LEDS_PER_GROUP-1) of a channel's group. The chain runs from CH9 down
+ * to CH0: CH9 is LEDs 3-5, right after STATUS, and CH0 is LEDs 30-32 at the far
+ * end. Index through this rather than by channel * LEDS_PER_GROUP. */
+#define CHANNEL_LED(ch, i) \
+    (CHANNEL_LED_BASE + (((NUM_CHANNELS - 1) - (ch)) * LEDS_PER_GROUP) + (i))
 #define Pixel_PRE_LEN    (12u)                           /* SPI bytes per LED: 3 channels x 4 bytes/channel */
 #define Pixel_RESET_LEN  (25u)                           /* SPI bytes for WS2812 reset pulse (>50us of 0x00) */
 #define COLOR_BUFFER_LEN (((LEDS_NUM * 3) * Pixel_PRE_LEN) + Pixel_RESET_LEN)
@@ -118,9 +126,11 @@
 
 /* Which of usb_cdc.h's USB_CDC_NUM_INSTANCES virtual COM ports carries the
  * channel-scan report (see Scan_Channel()), and which is bridged
- * transparently to USART3/the program connector (see Uart_Bridge_Service()). */
-#define USB_CDC_REPORT_PORT      (0)
-#define USB_CDC_UART_BRIDGE_PORT (1)
+ * transparently to USART3/the program connector (see Uart_Bridge_Service()).
+ * The host sees them by their interface strings, "config" and "prog" - see
+ * lib/usb_cdc/usb_cdc_desc.c, which has to follow if these are swapped. */
+#define USB_CDC_REPORT_PORT      (0) /* "config" */
+#define USB_CDC_UART_BRIDGE_PORT (1) /* "prog" */
 
 /* Per-channel voltage scan (triggered by the user button - see
  * Scan_Channel()): settle time after clearing/making a CH446Q crosspoint,
@@ -131,7 +141,8 @@
 #define MAIN_LOOP_PERIOD_MS (20) /* how often the main loop repeats - see Delay_Ms() at the bottom of it */
 
 /* How long the channel LEDs keep showing the last scan's VU meter before
- * blanking - see vu_meter_off_in_ms in the main loop. */
+ * going back to each channel's charge status - see vu_meter_off_in_ms in the
+ * main loop. */
 #define VU_METER_DISPLAY_S (5)
 
 /* How often the dummy-load gate (PA3/T1) toggles, driven by TIM3 - see
@@ -207,27 +218,31 @@ typedef struct
 static ws2812b_color_t leds[LEDS_NUM];
 static uint8_t color_buf[COLOR_BUFFER_LEN] = {0};
 
-/* Enable outputs, routed to the program connector (P3) as EN0..EN9. Each one
- * enables the IN100 on its beacon, which powers up and starts transmitting.
- * They are not charge control - charging is done entirely through Y0.
+/* CHANNEL NUMBERS ARE THE ORDER THE CELLS ARE USED IN, NOT THE SCHEMATIC'S
+ * BAT.CH<n> NET NAMES. Channel 0 is the first cell used and channel 9 the last.
+ * The schematic labels the charge lines the other way round: BAT.CH9 charges
+ * channel 0, and BAT.CH0 charges channel 9.
  *
- * INDEXED BY EN NUMBER, NOT BY CHANNEL. The enable tail runs opposite to the
- * charge tail. Measured on hardware: P3 contact 7 carries EN9 and contact 16
- * carries EN0, while the flex puts beacon 10's enable on contact 7 - and
- * beacon 10 is charge channel 0 (P2 pin 5, BAT.CH0, confirmed by injecting a
- * known voltage and seeing which tag responded). So channel 0 is gated by EN9
- * and channel 9 by EN0.
+ * Measured on hardware (a known voltage injected on one tail, reading which tag
+ * responded): the BAT.CH0 net (P2 pin 5) serves beacon 10, gated by EN9 (P3
+ * contact 7). So:
  *
- * Use CHANNEL_ENABLE() to reach a channel's enable. Indexing this array with a
- * channel number gates the mirror-image tag, which is a mistake that looks
- * entirely reasonable in a code review.
- */
+ *   channel 0 = BAT.CH9 = EN0 = beacon 1   (first cell used)
+ *   channel 9 = BAT.CH0 = EN9 = beacon 10  (last cell used)
+ *
+ * The EN names already run with the channels; only BAT.CH<n> is reversed, and
+ * CHANNEL_X() is the one place that deals with it. */
+
+/* Enable outputs, routed to the program connector (P3) as EN0..EN9, indexed by
+ * channel - EN<n> gates channel n. Each one enables the IN100 on its beacon,
+ * which powers up and starts transmitting. They are not charge control -
+ * charging is done entirely through Y0. */
 static const struct
 {
     GPIO_TypeDef *port;
     uint16_t pin;
 } channel_enable[NUM_CHANNELS] = {
-    {GPIOB, GPIO_Pin_5},  /* EN0 - channel 9, beacon 1 */
+    {GPIOB, GPIO_Pin_5},  /* EN0 - channel 0, beacon 1 */
     {GPIOB, GPIO_Pin_6},  /* EN1 */
     {GPIOB, GPIO_Pin_7},  /* EN2 */
     {GPIOB, GPIO_Pin_8},  /* EN3 */
@@ -236,18 +251,18 @@ static const struct
     {GPIOB, GPIO_Pin_11}, /* EN6 */
     {GPIOB, GPIO_Pin_12}, /* EN7 */
     {GPIOC, GPIO_Pin_14}, /* EN8 */
-    {GPIOC, GPIO_Pin_15}, /* EN9 - channel 0, beacon 10 */
+    {GPIOC, GPIO_Pin_15}, /* EN9 - channel 9, beacon 10 */
 };
 
-/* A channel's enable line. See the warning above the array. */
-#define CHANNEL_ENABLE(ch) (channel_enable[(NUM_CHANNELS - 1) - (ch)])
-
-/* BAT.CH<n> -> CH446Q X-input mapping, read directly off the schematic (U2):
+/* BAT.CH<n> net -> CH446Q X-input mapping, read directly off the schematic (U2)
+ * and INDEXED BY NET NAME, NOT BY CHANNEL:
  *   X6=BAT.CH2  X7=BAT.CH3  X8=BAT.CH4  X9=BAT.CH5  X10=BAT.CH6
  *   X11=BAT.CH7 X12=BAT.CH9 X13=BAT.CH8 X14=BAT.CH0 X15=BAT.CH1
- * (X0..X5 are unused) */
-static const uint8_t channel_to_x[NUM_CHANNELS] = {
-    14, /* BAT.CH0 */
+ * (X0..X5 are unused). Use CHANNEL_X() to reach a channel; indexing this with a
+ * channel number switches the mirror-image cell, which looks entirely
+ * reasonable in a code review. */
+static const uint8_t bat_ch_to_x[NUM_CHANNELS] = {
+    14, /* BAT.CH0 - channel 9 */
     15, /* BAT.CH1 */
     6,  /* BAT.CH2 */
     7,  /* BAT.CH3 */
@@ -256,8 +271,12 @@ static const uint8_t channel_to_x[NUM_CHANNELS] = {
     10, /* BAT.CH6 */
     11, /* BAT.CH7 */
     13, /* BAT.CH8 */
-    12, /* BAT.CH9 */
+    12, /* BAT.CH9 - channel 0 */
 };
+
+/* A channel's CH446Q X input. See the note above bat_ch_to_x[]. */
+#define CHANNEL_X(ch) (bat_ch_to_x[(NUM_CHANNELS - 1) - (ch)])
+
 #define MUX_Y_BAT_MON (1) /* CH446Q Y1 = BAT_MON, feeds the buffer op-amp (U3) -> PA0 */
 #define MUX_Y_CHARGER (0) /* CH446Q Y0 = charger output, see Mux_Connect_Charger() */
 #define MUX_Y_EXT_MON (7) /* CH446Q Y7 = EXT_MON, broken out to test header P1 */
@@ -267,36 +286,57 @@ static const uint8_t channel_to_x[NUM_CHANNELS] = {
  * on the X side; a revision that gives the drain its own output should point this
  * at it and leave EXT_MON as the pure observation point it was meant to be. */
 #define MUX_Y_DRAIN   MUX_Y_EXT_MON
-/* KNOWN TOO SHORT, AND LENGTHENING IT IS NOT THE FIX. Measured 30 Sep 2026 on a
- * three-cell sheet in a ten-channel board, so seven channels were empty:
+/* An unused X input, closed onto two Y outputs at once to join them - the
+ * CH446Q only switches X to Y, so two Ys can only meet through a common X. The
+ * drain uses it to reach BAT_MON, the presence pass to read the bare rail. */
+#define MUX_X_JUMPER (0)
+
+/* How long a channel's node and BAT_MON are held on the drain together - see
+ * Mux_Drain(). The RC is about 10 us (100k against ~100 pF), so this is
+ * generous; it is the figure the lab firmware and its self-test use, which is
+ * what has been run on hardware.
  *
- *   - The discharge curve of an empty X node through the 100k on EXT_MON does
- *     not reach its ~40 mV floor until about 5 ms. At 50 us nothing discharges.
- *   - An empty channel reports a REPRODUCIBLE 0.605 of whatever cell was
- *     measured before it (1487 mV after a 2457 mV cell, three times running),
- *     and decays when read repeatedly with no cell between. That is charge
- *     sharing with the BAT_MON bus, which is shared by every channel and which
- *     an empty, high-impedance channel cannot overwrite. There is no voltage on
- *     those channels at all; the reading belongs to the instrument.
- *   - Raising this to 10 ms does not fix it: the drain pulls the X node while it
- *     is disconnected from Y1, so Y1 keeps the previous reading and they simply
- *     share charge when connected.
- *   - Draining with BAT_MON already connected makes it WORSE, monotonically with
- *     drain time: the empty-channel floor went 23 mV (50 us, X alone) -> 460 mV
- *     (50 us, bus connected) -> 2117 mV (10 ms, bus connected). Something on Y1
- *     sources current into the node, and nothing in this source explains what.
+ * The drain used to reach the X node only, for 50 us, and an empty channel then
+ * read 0.605 of whichever channel was measured before it: BAT_MON is shared by
+ * every channel and kept the previous reading. Several variants were measured
+ * then (b32847f), including this one reading worse - but with MUX.RST idling
+ * at the level that, per the CH446Q datasheet, holds every crosspoint open. That
+ * was wrong (see Ch446q_Init()), so those figures need re-measuring against this
+ * method before they are taken to describe the board. */
+#define DRAIN_MS (10)
+
+/* Set at boot by Drain_Probe(): whether the 100k across P1 is fitted, so that
+ * Y7 really is a drain. Without it "draining" does nothing, and the readings
+ * that follow look like data rather than like a mistake. Never fit a wire link
+ * there instead: it would short a cell through the mux. */
+static uint8_t g_drain_fitted = 0;
+
+/* Drain probe verdict: BAT_MON charged from the rail must read above this, and
+ * collapse to under a quarter of it on the drain. The lab self-test's criterion. */
+#define DRAIN_PROBE_MIN_COUNTS (1000)
+
+/* PRESENCE, from the lab firmware, which measured it (its PROTOCOL.md). Two
+ * tests, and a channel is present if EITHER passes, because each misses the
+ * end of the range the other catches:
  *
- * Draining X on its own does work when held long enough - MONITOR on an empty
- * channel for 3 s took it from 1458 mV to 11 mV - so the resistor and the path
- * are fine. The unexplained part is the interaction with Y1.
+ * Pull-down: with a channel on the rail (Y0) and BAT_MON (Y1) together, BAT_MON
+ * reads that channel's node while the rail feeds it. Nothing attached, it
+ * follows the bare rail (rail0, read through MUX_X_JUMPER); a cell drags it
+ * down while it charges. Present if at least PRESENT_PULLDOWN_COUNTS below.
  *
- * DO NOT change this constant or the drain ordering without first metering what
- * P1's two pins connect to and what sits on the BAT_MON net at U3's input. Four
- * variants were tried blind and three made it worse.
+ * Level: after the drain, a cell that holds CELL_PRESENT_MV. Only meaningful
+ * when the drain is fitted, so skipped otherwise.
  *
- * The lab's own firmware uses 10 ms and does not show the artefact, but its
- * sheets populate every channel, which hides it regardless. */
-#define NODE_DRAIN_US (50)
+ *   case          level     pull-down   caught by
+ *   flat cell      15 mV      3334      pull-down only
+ *   1.9 V cell   1924 mV      1174      both
+ *   2.47 V cell  2467 mV       351      both
+ *   full cell    2650 mV        73      level only
+ *   empty slot     33 mV         1      neither
+ *
+ * Measured on the lab firmware, not yet on this one. */
+#define PRESENT_PULLDOWN_COUNTS (200)
+#define CELL_PRESENT_MV         (500)
 
 static uint16_t channel_mv[NUM_CHANNELS];
 
@@ -309,6 +349,16 @@ static uint16_t channel_mv[NUM_CHANNELS];
  * measured/monitored at once - see PROTOCOL.md. */
 static uint16_t g_charge_mask = (1u << NUM_CHANNELS) - 1;
 
+/* Channels the last scan found cut off the sheet - see Panel_First_On_Sheet().
+ * They are kept off the charger whatever g_charge_mask says, and kept apart
+ * from it so that a host's own CHARGE exclusions survive a scan, and a cut can
+ * be undone. Cleared when a panel is plugged in (see the main loop), and
+ * recomputed by every scan. */
+static uint16_t g_cut_mask = 0;
+
+/* Whether a channel goes on the charger: selected, and not cut. */
+#define CHANNEL_CHARGES(ch) ((((g_charge_mask & (uint16_t)~g_cut_mask) >> (ch)) & 1u) != 0)
+
 /* Channel currently connected to the external-monitor header (Y7,
  * EXT_MON), or -1 if none - see Protocol_Cmd_Monitor(). Only one channel
  * can be monitored at a time, and MEAS refuses to run while this is set -
@@ -319,10 +369,11 @@ static int8_t g_monitor_channel = -1;
  * (and cleared) by the main loop, which then runs the channel scan. */
 static volatile uint8_t g_scan_requested = 0;
 
-/* Milliseconds left before the channel LEDs blank (Clear_Channel_LEDs()),
- * counted down by MAIN_LOOP_PERIOD_MS per main-loop iteration; 0 means
- * already blanked/inactive. Reset to VU_METER_DISPLAY_S*1000 every time
- * Run_Channel_Scan() finishes. */
+/* Milliseconds left before the channel LEDs go back from the last scan's VU
+ * meter to charge status (Set_Channel_Charge_Status()), counted down by
+ * MAIN_LOOP_PERIOD_MS per main-loop iteration; 0 means charge status is
+ * showing. Reset to VU_METER_DISPLAY_S*1000 every time Run_Channel_Scan()
+ * finishes. */
 static uint32_t vu_meter_off_in_ms = 0;
 
 /* -----------------------------------------------------------------------
@@ -464,18 +515,54 @@ static void Set_Channel_VU_Meter(uint8_t channel, uint16_t mv)
 
     for (int i = 0; i < LEDS_PER_GROUP; i++)
     {
-        int idx = (channel * LEDS_PER_GROUP) + i;
-        leds[idx] = (i < level) ? color : (ws2812b_color_t){0};
+        leds[CHANNEL_LED(channel, i)] = (i < level) ? color : (ws2812b_color_t){0};
     }
 }
 
-/* Blanks every channel's VU-meter LEDs (not the STATUS group) - see
- * vu_meter_off_in_ms in the main loop. */
-static void Clear_Channel_LEDs(void)
+/* All of a channel's LEDs red: it reads empty but cannot have been cut - see
+ * Panel_First_On_Sheet(). The VU meter never lights red on its own, since
+ * anything under BATTERY_MV_EMPTY lights nothing, so this cannot be mistaken
+ * for a reading. */
+static void Set_Channel_Fault(uint8_t channel)
 {
-    for (int i = 0; i < STATUS_LED_BASE; i++)
+    for (int i = 0; i < LEDS_PER_GROUP; i++)
     {
-        leds[i] = (ws2812b_color_t){0};
+        leds[CHANNEL_LED(channel, i)] = (ws2812b_color_t){.g = 0x00, .r = 0x40, .b = 0x00};
+    }
+}
+
+/* What every channel's LEDs show when no scan result is on display - see
+ * vu_meter_off_in_ms in the main loop. The STATUS group is left alone.
+ *
+ * "Charging" means connected to the charger output (Y0), which is all this
+ * board can know: there is no current sense, so a full cell on the rail looks
+ * the same as a filling one. Dim, because this is on for hours.
+ *
+ *   blue    - on the charge rail
+ *   purple  - on the external monitor, so off the rail (see MONITOR)
+ *   off     - not charging (excluded with CHARGE <mask> 0, or cut)
+ *
+ * Needs its own colours: red, yellow and green belong to the VU meter and the
+ * fault indication, so a charge status cannot be misread as a measurement. */
+static void Set_Channel_Charge_Status(void)
+{
+    for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++)
+    {
+        ws2812b_color_t color = {0};
+
+        if (g_monitor_channel == (int8_t)channel)
+        {
+            color = (ws2812b_color_t){.g = 0x00, .r = 0x08, .b = 0x10}; /* purple: monitored */
+        }
+        else if (CHANNEL_CHARGES(channel))
+        {
+            color = (ws2812b_color_t){.g = 0x00, .r = 0x00, .b = 0x10}; /* blue: charging */
+        }
+
+        for (int i = 0; i < LEDS_PER_GROUP; i++)
+        {
+            leds[CHANNEL_LED(channel, i)] = color;
+        }
     }
 }
 
@@ -888,6 +975,52 @@ static uint8_t Protocol_Parse_Uint(const char *tok, int base, unsigned long max,
     return 1;
 }
 
+/* Pulls BAT_MON and one channel's X node to ground together, through the 100k
+ * across P1: MUX_X_JUMPER joins Y1 to Y7, and the channel's own X closes onto Y7.
+ * Draining the X node alone is not enough - BAT_MON keeps the previous channel's
+ * reading and shares it with the node as soon as they connect. The channel must
+ * already be off Y0, and it opens only its own crosspoints, so every other
+ * channel keeps charging. No-op unless Drain_Probe() found the resistor. */
+static void Mux_Drain(uint8_t x)
+{
+    if (!g_drain_fitted)
+    {
+        return;
+    }
+    Ch446q_Write(MUX_X_JUMPER, MUX_Y_BAT_MON, 1);
+    Ch446q_Write(MUX_X_JUMPER, MUX_Y_DRAIN, 1);
+    Ch446q_Write(x, MUX_Y_DRAIN, 1);
+    Delay_Ms(DRAIN_MS);
+    Ch446q_Write(x, MUX_Y_DRAIN, 0);
+    Ch446q_Write(MUX_X_JUMPER, MUX_Y_DRAIN, 0);
+    Ch446q_Write(MUX_X_JUMPER, MUX_Y_BAT_MON, 0);
+}
+
+/* Is the 100k fitted across P1? Charge BAT_MON from the rail through
+ * MUX_X_JUMPER, let go of the rail, join BAT_MON to Y7 and see whether it
+ * collapses. Clears the whole array, so call it before charging is set up. */
+static uint8_t Drain_Probe(void)
+{
+    Ch446q_Reset();
+    Delay_Ms(MUX_SETTLE_MS);
+
+    Ch446q_Write(MUX_X_JUMPER, MUX_Y_CHARGER, 1); /* rail -> X0 */
+    Ch446q_Write(MUX_X_JUMPER, MUX_Y_BAT_MON, 1); /* X0 -> BAT_MON */
+    Delay_Ms(MUX_SETTLE_MS);
+    Ch446q_Write(MUX_X_JUMPER, MUX_Y_CHARGER, 0); /* let go of the rail */
+    Delay_Ms(1);
+    uint16_t charged = Bat_Mon_Read_Counts_Averaged(8);
+
+    Ch446q_Write(MUX_X_JUMPER, MUX_Y_DRAIN, 1); /* BAT_MON -> Y7 -> P1 */
+    Delay_Ms(5);
+    uint16_t after = Bat_Mon_Read_Counts_Averaged(8);
+
+    Ch446q_Reset();
+    PRINT("DRAIN probe: %u -> %u counts\r\n", (unsigned)charged, (unsigned)after);
+
+    return (charged > DRAIN_PROBE_MIN_COUNTS && after < charged / 4) ? 1 : 0;
+}
+
 /* Blocking measurement of one channel's voltage: temporarily disconnects
  * just this channel from the charger (Y0) - a channel can't be charging
  * and measured at once, see PROTOCOL.md - connects it to BAT_MON (Y1),
@@ -898,23 +1031,15 @@ static uint8_t Protocol_Parse_Uint(const char *tok, int base, unsigned long max,
  * all 10 channels instead, and is left untouched. */
 static uint16_t Measure_Channel_mV(uint8_t channel, uint16_t *counts_out)
 {
-    Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, 0);
+    Ch446q_Write(CHANNEL_X(channel), MUX_Y_CHARGER, 0);
 
-    /* Drain the node before reading it. Without this an empty slot, or one
-     * behind a bad contact, reports whatever the previous channel measured -
-     * the X node holds its charge and nothing pulls it down. Y7 reaches the
-     * 100k on the test header, which is there for exactly this; a cell that is
-     * present drives the node back to its own voltage in microseconds, so the
-     * drain costs nothing in accuracy.
-     *
-     * If that resistor is not populated this is a no-op rather than an error,
-     * and a board revision that gives the drain its own mux output only needs
-     * MUX_Y_DRAIN pointed at it. */
-    Ch446q_Write(channel_to_x[channel], MUX_Y_DRAIN, 1);
-    Delay_Us(NODE_DRAIN_US);
-    Ch446q_Write(channel_to_x[channel], MUX_Y_DRAIN, 0);
+    /* Without this an empty slot, or one behind a bad contact, reports
+     * whatever the previous channel left on BAT_MON. A cell that is present
+     * drives the node back to its own voltage, so it costs nothing in
+     * accuracy. */
+    Mux_Drain(CHANNEL_X(channel));
 
-    Ch446q_Write(channel_to_x[channel], MUX_Y_BAT_MON, 1);
+    Ch446q_Write(CHANNEL_X(channel), MUX_Y_BAT_MON, 1);
     Delay_Ms(MUX_SETTLE_MS);
 
     uint16_t counts = Bat_Mon_Read_Counts_Averaged(CHANNEL_SCAN_SAMPLES);
@@ -925,10 +1050,10 @@ static uint16_t Measure_Channel_mV(uint8_t channel, uint16_t *counts_out)
         *counts_out = counts;
     }
 
-    Ch446q_Write(channel_to_x[channel], MUX_Y_BAT_MON, 0);
-    if (g_charge_mask & (1u << channel))
+    Ch446q_Write(CHANNEL_X(channel), MUX_Y_BAT_MON, 0);
+    if (CHANNEL_CHARGES(channel))
     {
-        Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, 1);
+        Ch446q_Write(CHANNEL_X(channel), MUX_Y_CHARGER, 1);
     }
 
     return mv;
@@ -972,7 +1097,7 @@ static void Protocol_Cmd_Enable(const char *tag, char *cursor)
         return;
     }
 
-    GPIO_WriteBit(CHANNEL_ENABLE(channel).port, CHANNEL_ENABLE(channel).pin, state ? Bit_SET : Bit_RESET);
+    GPIO_WriteBit(channel_enable[channel].port, channel_enable[channel].pin, state ? Bit_SET : Bit_RESET);
 
     Protocol_Send(tag, "OK", "%u %u", (unsigned)channel, (unsigned)state);
 }
@@ -999,7 +1124,6 @@ static void Protocol_Cmd_Charge(const char *tag, char *cursor)
     {
         if (mask & (1u << channel))
         {
-            Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, (uint8_t)state);
             if (state)
             {
                 g_charge_mask |= (1u << channel);
@@ -1008,6 +1132,10 @@ static void Protocol_Cmd_Charge(const char *tag, char *cursor)
             {
                 g_charge_mask &= (uint16_t)~(1u << channel);
             }
+            /* A cut channel stays off the rail even when asked for: it is
+             * remembered as selected, and charges again if a later scan or
+             * a new panel finds a cell there. */
+            Ch446q_Write(CHANNEL_X(channel), MUX_Y_CHARGER, CHANNEL_CHARGES(channel) ? 1 : 0);
         }
     }
 
@@ -1034,23 +1162,23 @@ static void Protocol_Cmd_Monitor(const char *tag, char *cursor)
          * switch it over rather than stacking crosspoints. */
         if (g_monitor_channel >= 0 && g_monitor_channel != (int8_t)channel)
         {
-            Ch446q_Write(channel_to_x[g_monitor_channel], MUX_Y_EXT_MON, 0);
+            Ch446q_Write(CHANNEL_X(g_monitor_channel), MUX_Y_EXT_MON, 0);
         }
         /* A channel can't be charging and monitored at once. */
-        Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, 0);
-        Ch446q_Write(channel_to_x[channel], MUX_Y_EXT_MON, 1);
+        Ch446q_Write(CHANNEL_X(channel), MUX_Y_CHARGER, 0);
+        Ch446q_Write(CHANNEL_X(channel), MUX_Y_EXT_MON, 1);
         g_monitor_channel = (int8_t)channel;
     }
     else
     {
-        Ch446q_Write(channel_to_x[channel], MUX_Y_EXT_MON, 0);
+        Ch446q_Write(CHANNEL_X(channel), MUX_Y_EXT_MON, 0);
         if (g_monitor_channel == (int8_t)channel)
         {
             g_monitor_channel = -1;
         }
-        if (g_charge_mask & (1u << channel))
+        if (CHANNEL_CHARGES(channel))
         {
-            Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, 1);
+            Ch446q_Write(CHANNEL_X(channel), MUX_Y_CHARGER, 1);
         }
     }
 
@@ -1174,7 +1302,7 @@ typedef enum
 {
     SCAN_STATE_MUX_DISABLE = 0, /* 1. disable all CH446Q outputs */
     SCAN_STATE_SETTLE_DISABLE,  /* 2. wait MUX_SETTLE_MS */
-    SCAN_STATE_DRAIN,           /* 2b. pull the X node down before believing it */
+    SCAN_STATE_DRAIN,           /* 2b. drain the X node and BAT_MON together - Mux_Drain() */
     SCAN_STATE_MUX_CONNECT,     /* 3+4. connect BAT.CH<n> -> BAT_MON and enable it */
     SCAN_STATE_SETTLE_CONNECT,  /* 5. wait MUX_SETTLE_MS to let it settle */
     SCAN_STATE_SAMPLE,          /* 6+7. average multiple ADC reads */
@@ -1208,20 +1336,10 @@ static void Scan_Channel(uint8_t channel)
                 break;
 
             case SCAN_STATE_DRAIN:
-                /* Same reason as Measure_Channel_mV(): an empty slot, or one
-                 * behind a bad contact, otherwise reports whatever charge is
-                 * left on the X node. Nothing pulls it down, and the charger is
-                 * reconnected to every channel between scans, so each press of
-                 * the button samples a node that was freshly charged - readings
-                 * climb with repeated scans and an unpopulated channel can show
-                 * a full cell. A present cell drives the node back to its own
-                 * voltage in microseconds, so this costs nothing in accuracy.
-                 *
-                 * As there, this is a no-op rather than an error if the 100k on
-                 * the test header is not populated. */
-                Ch446q_Write(channel_to_x[channel], MUX_Y_DRAIN, 1);
-                Delay_Us(NODE_DRAIN_US);
-                Ch446q_Write(channel_to_x[channel], MUX_Y_DRAIN, 0);
+                /* Same as Measure_Channel_mV(). The charger was on every
+                 * channel until the reset above, so without this an empty or
+                 * cut channel's node still holds the rail and reads full. */
+                Mux_Drain(CHANNEL_X(channel));
                 state = SCAN_STATE_MUX_CONNECT;
                 break;
 
@@ -1230,7 +1348,7 @@ static void Scan_Channel(uint8_t channel)
                  * pulse both programs and enables the new crosspoint in the
                  * same operation, so "configure" and "enable" collapse into
                  * this one Ch446q_Write() call. */
-                Ch446q_Write(channel_to_x[channel], MUX_Y_BAT_MON, 1);
+                Ch446q_Write(CHANNEL_X(channel), MUX_Y_BAT_MON, 1);
                 state = SCAN_STATE_SETTLE_CONNECT;
                 break;
 
@@ -1275,7 +1393,7 @@ static void Scan_Channel(uint8_t channel)
  * spending only while there is something to protect. */
 static void Dummy_Load_Update(void)
 {
-    GPIO_WriteBit(DUMMY_LOAD_PORT, DUMMY_LOAD_PIN, g_charge_mask ? Bit_SET : Bit_RESET);
+    GPIO_WriteBit(DUMMY_LOAD_PORT, DUMMY_LOAD_PIN, (g_charge_mask & (uint16_t)~g_cut_mask) ? Bit_SET : Bit_RESET);
 }
 
 static void Mux_Connect_Charger(void)
@@ -1293,9 +1411,9 @@ static void Mux_Connect_Charger(void)
          * the next scan - and a scan is what the button triggers. A channel is
          * excluded for a reason (a cell that fails on charge, or one being kept
          * for analysis), so the exclusion has to outlive a button press. */
-        uint8_t on = (uint8_t)((g_charge_mask >> channel) & 1u);
+        uint8_t on = CHANNEL_CHARGES(channel) ? 1 : 0;
 
-        Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, on);
+        Ch446q_Write(CHANNEL_X(channel), MUX_Y_CHARGER, on);
     }
 
     /* The reset above opened Y7 along with everything else. */
@@ -1304,17 +1422,135 @@ static void Mux_Connect_Charger(void)
     Dummy_Load_Update();
 }
 
-/* 9. Sweep every channel in turn, then resume charging on all of them. */
+/* PRESENCE PASS: returns the bare rail (rail0) and fills node[] with each
+ * channel's node read while the rail feeds it - see PRESENT_PULLDOWN_COUNTS.
+ * Every channel is off the rail for this, ~110 ms in all; Mux_Connect_Charger()
+ * puts charging back once the scan is done. */
+static uint16_t Rail_Pass(uint16_t node[NUM_CHANNELS])
+{
+    Ch446q_Reset();
+    Delay_Ms(MUX_SETTLE_MS);
+
+    Ch446q_Write(MUX_X_JUMPER, MUX_Y_CHARGER, 1);
+    Ch446q_Write(MUX_X_JUMPER, MUX_Y_BAT_MON, 1);
+    Delay_Ms(MUX_SETTLE_MS);
+    uint16_t rail0 = Bat_Mon_Read_Counts_Averaged(CHANNEL_SCAN_SAMPLES);
+    /* Released before the channels: left on Y1 it would tie BAT_MON to the
+     * rail and hide every node. */
+    Ch446q_Write(MUX_X_JUMPER, MUX_Y_BAT_MON, 0);
+    Ch446q_Write(MUX_X_JUMPER, MUX_Y_CHARGER, 0);
+
+    for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++)
+    {
+        Ch446q_Write(CHANNEL_X(channel), MUX_Y_CHARGER, 1);
+        Ch446q_Write(CHANNEL_X(channel), MUX_Y_BAT_MON, 1);
+        Delay_Ms(MUX_SETTLE_MS);
+        node[channel] = Bat_Mon_Read_Counts_Averaged(CHANNEL_SCAN_SAMPLES);
+        Ch446q_Write(CHANNEL_X(channel), MUX_Y_BAT_MON, 0);
+        Ch446q_Write(CHANNEL_X(channel), MUX_Y_CHARGER, 0);
+    }
+
+    return rail0;
+}
+
+/* Which channels hold a cell: pulled the rail down, or (with the drain fitted)
+ * held a real voltage. See PRESENT_PULLDOWN_COUNTS for why it takes both. */
+static uint16_t Present_Mask(uint16_t rail0, const uint16_t node[NUM_CHANNELS])
+{
+    uint16_t present = 0;
+
+    for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++)
+    {
+        uint8_t pulled = (node[channel] + PRESENT_PULLDOWN_COUNTS < rail0) ? 1 : 0;
+        uint8_t holds = (g_drain_fitted && channel_mv[channel] >= CELL_PRESENT_MV) ? 1 : 0;
+
+        if (pulled || holds)
+        {
+            present |= (uint16_t)(1u << channel);
+        }
+    }
+
+    return present;
+}
+
+/* The lowest channel still on the sheet, or NUM_CHANNELS if none holds a cell.
+ *
+ * Tags come off the sheet one at a time, channel 0 (beacon 1) first and
+ * channel 9 (beacon 10) last, and none can be skipped. So the cells still on the
+ * sheet are always channels first..9 with nothing missing in between, and where
+ * an absent channel sits says what it means:
+ *
+ *   - below first: cut;
+ *   - at or above first: cannot have been cut, so a bad contact or a cell gone
+ *     open-circuit.
+ *
+ * Presence comes from the pull-down as well as the voltage, so a flat cell
+ * still counts as present - it drags the rail down hardest of all. What remains
+ * indistinguishable is an open-circuit cell at the bottom of the run from a cut
+ * one, and a sheet with every tag cut from no sheet at all.
+ *
+ * Run_Channel_Scan() takes the channels below first off the charger (g_cut_mask). */
+static uint8_t Panel_First_On_Sheet(uint16_t present)
+{
+    for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++)
+    {
+        if (present & (1u << channel))
+        {
+            return channel;
+        }
+    }
+
+    return NUM_CHANNELS;
+}
+
+/* 9. One presence pass, then every channel measured in turn, then charging
+ * resumed on the channels g_charge_mask selects that are not cut. */
 static void Run_Channel_Scan(void)
 {
+    uint16_t node[NUM_CHANNELS];
+    uint16_t rail0 = Rail_Pass(node);
+
     for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++)
     {
         Scan_Channel(channel);
     }
 
+    uint16_t present = Present_Mask(rail0, node);
+    uint8_t first = Panel_First_On_Sheet(present);
+    uint16_t faults = 0;
+
+    for (uint8_t channel = first; channel < NUM_CHANNELS; channel++)
+    {
+        if (!(present & (1u << channel)))
+        {
+            faults |= (uint16_t)(1u << channel);
+            Set_Channel_Fault(channel);
+        }
+    }
+
+    /* Stop charging what has been cut - but only when the answer can be
+     * trusted. A full cell barely pulls the rail down, so without the drain
+     * (and with it the level test) a full cell at the bottom of the run would
+     * be taken for cut. And with no cell found anywhere, a sheet of full cells
+     * on such a board looks like no sheet at all. Every scan recomputes this,
+     * and the rail pass tests every channel whether it is charging or not, so
+     * a cell wrongly taken for cut is found again next time. */
+    if (g_drain_fitted && first < NUM_CHANNELS)
+    {
+        g_cut_mask = (uint16_t)((1u << first) - 1u);
+    }
+    else
+    {
+        g_cut_mask = 0;
+    }
+
+    PRINT("PANEL: first on sheet %u, faults %03X, cut %03X\r\n", (unsigned)first, (unsigned)faults,
+          (unsigned)g_cut_mask);
+
     Mux_Connect_Charger();
     if (USB_CDC_IsOpen(USB_CDC_REPORT_PORT))
     {
+        Protocol_Send_Event("PANEL %u %03X %03X", (unsigned)first, (unsigned)faults, (unsigned)g_cut_mask);
         Protocol_Send_Event("SCAN_DONE");
     }
 
@@ -1349,8 +1585,9 @@ int main(void)
     Dummy_Load_Timer_Init();
     Button_EXTI_Init();
     Ch446q_Init();         /* claims PA1/PA2 (RST/STB) and PC18/PC19 (DAT/CS-CK), see ch446q.h for which backend */
-    Mux_Connect_Charger(); /* charge every connected cell by default until the first scan */
-    Bat_Mon_ADC_Init();
+    Bat_Mon_ADC_Init();             /* before the probe, which reads it */
+    g_drain_fitted = Drain_Probe(); /* before charging: it clears the array */
+    Mux_Connect_Charger();          /* charge every connected cell by default until the first scan */
     USB_CDC_Init();
 
     SPI_1Lines_HalfDuplex_Init();
@@ -1387,13 +1624,26 @@ int main(void)
         if (vu_meter_off_in_ms > 0)
         {
             vu_meter_off_in_ms = (vu_meter_off_in_ms > MAIN_LOOP_PERIOD_MS) ? (vu_meter_off_in_ms - MAIN_LOOP_PERIOD_MS) : 0;
-            if (vu_meter_off_in_ms == 0)
-            {
-                Clear_Channel_LEDs();
-            }
+        }
+        if (vu_meter_off_in_ms == 0)
+        {
+            /* Redrawn every pass rather than once, so a CHARGE or MONITOR from
+             * the host shows immediately. */
+            Set_Channel_Charge_Status();
         }
 
-        if (Chg_Connected())
+        /* A panel plugged in is a new sheet until a scan says otherwise, so
+         * nothing on it counts as cut yet. */
+        static uint8_t chg_was_connected = 0;
+        uint8_t chg_connected = Chg_Connected();
+        if (chg_connected && !chg_was_connected && g_cut_mask)
+        {
+            g_cut_mask = 0;
+            Mux_Connect_Charger();
+        }
+        chg_was_connected = chg_connected;
+
+        if (chg_connected)
         {
             Set_Status_Color(0x00, 0x40, 0x00); /* green: battery pack connected */
         }

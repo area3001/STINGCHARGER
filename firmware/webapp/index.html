@@ -101,6 +101,10 @@
   .mv.full { color: var(--ok); }
   .mv.unknown { color: var(--muted); font-weight: 400; }
 
+  .sheet { font-size: 12px; color: var(--muted); }
+  .sheet.cut { text-decoration: line-through; }
+  .sheet.fault { color: var(--err); font-weight: 600; }
+
   .status { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
   .status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
   .status.charging { color: var(--ok); }
@@ -189,10 +193,11 @@
       <table>
         <thead>
           <tr>
-            <th></th>
+            <th><input type="checkbox" id="sel-all" title="Select or deselect all channels"></th>
             <th>Channel</th>
             <th>Status</th>
             <th>Voltage</th>
+            <th>Sheet</th>
             <th></th>
             <th>Enable</th>
             <th>Monitor</th>
@@ -217,8 +222,14 @@
 
 const NUM_CHANNELS = 10;
 /* Same thresholds as BATTERY_MV_EMPTY/BATTERY_MV_FULL in src/main.c. */
-const BATTERY_MV_EMPTY = 1500;
-const BATTERY_MV_FULL = 2700;
+const BATTERY_MV_EMPTY = 1100;
+const BATTERY_MV_FULL = 2630;
+/* Same as CELL_PRESENT_MV in src/main.c. "Measure all" has only voltages to go
+ * on, so it cannot see a flat cell, which reads close to zero but is there: one
+ * inside the run shows as a fault, one at the bottom as a cut. The device's
+ * button scan (!PANEL) also tests whether each cell pulls the charge rail down,
+ * and has neither blind spot. */
+const CELL_PRESENT_MV = 500;
 
 /* ---------------------------------------------------------------------
  * Serial transport: line framing + tag-correlated command/response, per
@@ -333,6 +344,11 @@ class StingCharger extends EventTarget {
     if (type === 'MEAS') {
       const [ch, mv] = rest.map(Number);
       this.dispatchEvent(new CustomEvent('measurement', { detail: { channel: ch, mv } }));
+    } else if (type === 'PANEL') {
+      const first = Number(rest[0]);
+      const faults = parseInt(rest[1], 16);
+      const cut = rest[2] === undefined ? 0 : parseInt(rest[2], 16);
+      this.dispatchEvent(new CustomEvent('panel', { detail: { first, faults, cut } }));
     } else if (type === 'SCAN_DONE') {
       this.dispatchEvent(new Event('scandone'));
     }
@@ -381,6 +397,9 @@ const device = new StingCharger();
  * charges by default, matching the firmware's own default - like the
  * firmware, it's only ever updated by a successful CHARGE, never read back. */
 let chargeMask = (1 << NUM_CHANNELS) - 1;
+/* Channels the device keeps off the charger as cut, from its last !PANEL -
+ * whatever chargeMask says. Unknown until a button scan, so assumed none. */
+let cutMask = 0;
 let monitorChannel = null;
 
 const el = (id) => document.getElementById(id);
@@ -413,11 +432,15 @@ function logLine(kind, text) {
 device.addEventListener('log', (e) => logLine(e.detail.kind, e.detail.text));
 device.addEventListener('disconnected', () => setConnected(false));
 device.addEventListener('measurement', (e) => setVoltage(e.detail.channel, e.detail.mv));
+device.addEventListener('panel', (e) => {
+  cutMask = e.detail.cut;
+  renderSheet(e.detail.first, e.detail.faults);
+  renderChannelStates();
+});
 device.addEventListener('scandone', () => {
-  /* The button-triggered scan ends by reconnecting every channel to the
-   * charger, which also drops any monitor connection - see
-   * Mux_Connect_Charger() in src/main.c. */
-  chargeMask = (1 << NUM_CHANNELS) - 1;
+  /* The button-triggered scan ends by reconnecting the channels configured to
+   * charge, which leaves chargeMask as it was but drops any monitor
+   * connection - see Mux_Connect_Charger() in src/main.c. */
   monitorChannel = null;
   renderChannelStates();
   logLine('event', 'Button-triggered scan complete');
@@ -430,14 +453,52 @@ function mvClass(mv) {
   return 'full';
 }
 
+/* Tags come off the sheet one at a time, channel 0 (beacon 1) first and channel 9
+ * (beacon 10) last, with none skipped - so the cells still on it are always
+ * channels first..9. Below first is cut; an empty reading at or above it cannot be
+ * a cut, so it is a dead cell or a bad contact. Same rule as
+ * Panel_First_On_Sheet() in src/main.c, which sends it as !PANEL after a
+ * button scan; "Measure all" works it out here from its own readings. */
+function panelLayout(mvs) {
+  let first = mvs.findIndex((mv) => mv >= CELL_PRESENT_MV);
+  if (first < 0) first = NUM_CHANNELS;
+  let faults = 0;
+  for (let ch = first; ch < NUM_CHANNELS; ch++) {
+    if (mvs[ch] < CELL_PRESENT_MV) faults |= 1 << ch;
+  }
+  return { first, faults };
+}
+
+function renderSheet(first, faults) {
+  for (let ch = 0; ch < NUM_CHANNELS; ch++) {
+    const span = el('sheet-' + ch);
+    if (ch < first) {
+      span.textContent = 'Cut';
+      span.className = 'sheet cut';
+    } else if (faults & (1 << ch)) {
+      span.textContent = 'Dead or bad contact';
+      span.className = 'sheet fault';
+    } else {
+      span.textContent = 'On sheet';
+      span.className = 'sheet';
+    }
+  }
+  if (first === NUM_CHANNELS) {
+    logLine('event', 'No channel reads a cell: every tag cut, or the whole sheet flat');
+  }
+}
+
+/* Rows are labelled CH1..CH10 for people; ch itself stays the protocol's 0-9,
+ * so everything sent to the device and every element id uses it unchanged. */
 function buildRows() {
   for (let ch = 0; ch < NUM_CHANNELS; ch++) {
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td><input type="checkbox" class="ch-select" id="sel-${ch}" data-ch="${ch}"></td>
-      <td>CH${ch}</td>
+      <td>CH${ch + 1}</td>
       <td><span class="status" id="status-${ch}"></span></td>
       <td><span class="mv unknown" id="mv-${ch}">-</span></td>
+      <td><span class="sheet" id="sheet-${ch}">-</span></td>
       <td><button class="small" id="meas-${ch}" data-ch="${ch}" data-action="measure">Measure</button></td>
       <td>
         <label class="switch">
@@ -452,6 +513,29 @@ function buildRows() {
 
   rowsEl.addEventListener('click', onRowAction);
   rowsEl.addEventListener('change', onRowAction);
+  rowsEl.addEventListener('change', (e) => {
+    if (e.target.classList.contains('ch-select')) syncSelectAll();
+  });
+
+  el('sel-all').addEventListener('change', (e) => {
+    /* Only the boxes that can be ticked: the monitored channel's is disabled,
+     * because the device would refuse to charge it. */
+    document.querySelectorAll('.ch-select:not(:disabled)').forEach((cb) => {
+      cb.checked = e.target.checked;
+    });
+    syncSelectAll();
+  });
+}
+
+/* Ticked when every selectable channel is, cleared when none is, and
+ * indeterminate in between. */
+function syncSelectAll() {
+  const all = el('sel-all');
+  const boxes = [...document.querySelectorAll('.ch-select:not(:disabled)')];
+  const ticked = boxes.filter((cb) => cb.checked).length;
+  all.disabled = boxes.length === 0;
+  all.checked = boxes.length > 0 && ticked === boxes.length;
+  all.indeterminate = ticked > 0 && ticked < boxes.length;
 }
 
 async function onRowAction(e) {
@@ -476,6 +560,7 @@ async function onRowAction(e) {
 async function measureChannel(ch) {
   const [chStr, mvStr] = await device.measure(ch);
   setVoltage(Number(chStr), Number(mvStr));
+  return Number(mvStr);
 }
 
 function setVoltage(ch, mv) {
@@ -509,10 +594,11 @@ function renderChannelStates() {
 
   for (let ch = 0; ch < NUM_CHANNELS; ch++) {
     const isMonitored = ch === monitorChannel;
-    const isCharging = !isMonitored && (chargeMask & (1 << ch)) !== 0;
+    const isCut = (cutMask & (1 << ch)) !== 0;
+    const isCharging = !isMonitored && !isCut && (chargeMask & (1 << ch)) !== 0;
 
     const status = el('status-' + ch);
-    status.textContent = isMonitored ? 'Monitoring' : isCharging ? 'Charging' : 'Idle';
+    status.textContent = isMonitored ? 'Monitoring' : isCharging ? 'Charging' : isCut ? 'Idle (cut)' : 'Idle';
     status.className = 'status ' + (isMonitored ? 'monitoring' : isCharging ? 'charging' : 'idle');
 
     el('meas-' + ch).disabled = !device.connected || measuringBlocked;
@@ -525,6 +611,7 @@ function renderChannelStates() {
     sel.disabled = !device.connected || isMonitored;
     if (isMonitored) sel.checked = false;
   }
+  syncSelectAll();
 }
 
 function selectedMask() {
@@ -538,9 +625,12 @@ function selectedMask() {
 btnMeasureAll.addEventListener('click', async () => {
   btnMeasureAll.disabled = true;
   try {
+    const mvs = [];
     for (let ch = 0; ch < NUM_CHANNELS; ch++) {
-      await measureChannel(ch);
+      mvs.push(await measureChannel(ch));
     }
+    const { first, faults } = panelLayout(mvs);
+    renderSheet(first, faults);
   } catch (err) {
     logLine('err', err.message);
   } finally {
@@ -590,6 +680,7 @@ function setConnected(connected) {
   if (!connected) {
     /* Reset to the device's own power-on defaults - see PROTOCOL.md. */
     chargeMask = (1 << NUM_CHANNELS) - 1;
+    cutMask = 0;
     monitorChannel = null;
     pingResult.textContent = '';
   }

@@ -1,7 +1,7 @@
 # Host command protocol
 
 A line-based, ASCII request/response protocol carried over
-`USB_CDC_REPORT_PORT` (USB-CDC instance 0 - see `lib/usb_cdc/README.md` and
+`USB_CDC_REPORT_PORT` (USB-CDC instance 0, the port named `config` - see `lib/usb_cdc/README.md` and
 `src/main.c`'s `Protocol_Service()`). It lets a host PC drive the four
 per-channel operations the hardware supports (measure, enable, charge,
 connect to the external monitor header) and also carries the existing
@@ -106,11 +106,13 @@ below). Every other channel is left untouched throughout.
 ```
 
 **Why the node is drained first.** The X node holds its charge once it is off
-the rail, and nothing on the board pulls it down, so without a drain an empty
-slot - or one behind a bad contact - reports whatever the previous channel
-measured. The drain is a brief connection to the 100 kΩ on the test header. A
-cell that is present drives the node back to its own voltage in microseconds,
-so this costs nothing in accuracy and makes an absent channel read a true zero.
+the rail, and so does `BAT_MON`, which every channel shares. Without a drain an
+empty slot - or one behind a bad contact - reports whatever the previous
+channel left there. The drain joins both to the 100 kΩ on the test header for
+10 ms, and runs only if a probe at boot found that resistor fitted. A cell
+that is present drives the node back to its own voltage, so this costs nothing
+in accuracy. The method is the lab firmware's; see "Needs re-measuring" in
+`README.md` for what is still to be confirmed on this one.
 
 **Why counts are reported as well as millivolts.** The ADC's reference is VDD,
 which is the same 2.7 V rail the cells charge from. A sagging rail therefore
@@ -128,12 +130,13 @@ not charge control, which goes through `Y0`.
   (disable) or `1` (enable).
 - Response: `<tag> OK <ch> <state>`.
 
-**`ch` is a channel, not an `EN` number, and the two run in opposite
-directions.** Measured on hardware: P3 contact 7 carries `EN9` while the flex
-puts beacon 10's enable on that contact, and beacon 10 is charge channel 0. So
-channel 0 is gated by `EN9` and channel 9 by `EN0`. The command takes a channel
-and does the mapping, so `ENABLE 0 1` wakes the same tag that `MEAS 0` reads -
-but anything driving the `EN` lines by another route has to invert.
+**Channels are numbered in the order the cells are used, and `EN<n>` gates
+channel `n`.** Channel 0 is the first cell used (beacon 1), channel 9 the last
+(beacon 10). The schematic's charge-line names run the other way - `BAT.CH9`
+charges channel 0 and `BAT.CH0` charges channel 9 - so anything reaching the
+mux by net name has to invert. Measured on hardware: the `BAT.CH0` net serves
+beacon 10, which `EN9` (P3 contact 7) gates. So `ENABLE 0 1` wakes the same tag
+that `MEAS 0` reads.
 
 ```
 > >2 ENABLE 3 1
@@ -146,6 +149,8 @@ Connects (`1`) or disconnects (`0`) the given channels' CH446Q crosspoint to
 the charger output (`Y0`), independently of every other channel's mux
 state - this does not disturb channels outside the mask. Also updates which
 channels are remembered as "should be charging" (see "exclusivity" below).
+A channel the last scan found cut (see `!PANEL`) is remembered as selected
+but stays off the charger until a scan or a new panel finds a cell there.
 
 - `mask`: 3 hex digits, bit `n` = channel `n` (`0x000`-`0x3FF`).
 - `1`: `0` (stop) or `1` (start).
@@ -200,9 +205,55 @@ the same stream. Currently only the button-triggered channel scan
 One per channel, in channel order, as the scan sweeps all 10 - same
 payload shape as a `MEAS` command's `OK` response, just unsolicited.
 
+
+```
+!PANEL <first> <faults> <cut>
+```
+
+Sent once after the last `!MEAS`: what the scan says about the sheet.
+
+- `first`: the lowest channel that holds a cell, `0`-`9`, or `10` if none
+  does. A channel holds one if it drags the charge rail down when connected
+  to it, or reads at least 500 mV after the drain - see "Channel scan" in
+  `README.md`. A flat cell counts: it drags the rail down hardest.
+- `faults`: 3 hex digits, bit `n` = channel `n`, for channels at or above
+  `first` that hold no cell.
+- `cut`: 3 hex digits, the channels now kept **off the charger** as cut -
+  every channel below `first`, or `000` when the device doesn't trust the
+  answer enough to act on it (see below).
+
+This rests on how a sheet is used. It starts full, and tags come off it one at
+a time, channel 0 (beacon 1) first and channel 9 (beacon 10) last, with none
+skipped. So the cells still on the sheet are always channels `first`..9 with
+nothing missing, and:
+
+- channels below `first` have been **cut**;
+- a channel in `faults` holds no cell but **cannot have been cut**, so it is
+  a bad contact or a cell gone open-circuit. Its three LEDs light red.
+
+Two cases look alike and cannot be separated. An open-circuit cell at the
+bottom of the run reads as a cut, and a sheet with every tag cut reads the same
+as no sheet (`first` = `10`).
+
+**Cut channels are taken off the charger**, whatever `CHARGE` selected, and
+the dummy load and the charge-status LEDs follow. That only happens when it is
+safe to: the boot probe must have found the drain resistor, and at least one
+cell must have been found. Without the drain the level test is off, and a full
+cell barely pulls the rail down, so a full cell at the bottom of the run would
+look cut and a sheet of full cells would look like none. In those cases `cut`
+is `000` and everything selected keeps charging.
+
+A cut is not permanent. Every scan recomputes it, and the presence pass tests
+every channel whether it is charging or not, so a cell wrongly taken for cut
+charges again after the next scan. Plugging a panel in clears it too, since a
+panel plugged in is a new sheet until a scan says otherwise.
+
+The presence test and its thresholds come from the lab firmware, where they
+were measured. They have not yet been run in this one.
+
 ```
 !SCAN_DONE
 ```
 
-Sent once after all 10 channels have been measured and every channel has
-been reconnected to the charger output.
+Sent once after all 10 channels have been measured and every channel
+configured to charge has been reconnected to the charger output.
