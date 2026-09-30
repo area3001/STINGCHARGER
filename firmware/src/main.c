@@ -167,7 +167,13 @@ static void Dummy_Load_Update(void);
  * TODO: not yet verified against real hardware (ADC reference accuracy,
  * U3's actual gain).
  */
-#define BATTERY_MV_EMPTY (1500)
+/* "Empty" is 1100, not the datasheet's 1.5 V. The ITEN cells spec a 1.5-2.7 V
+ * charge-discharge range, but the InPlay IN100 runs down to 1.1 V and a tag
+ * goes on beaconing the whole way, so a display bottoming out at 1500 shows
+ * nothing for the last 400 mV of genuine working range - a cell that is still
+ * doing its job reads as flat and red. Measured: healthy cells take 105-114
+ * minutes to fall from full to 1100 mV on their own enable dividers. */
+#define BATTERY_MV_EMPTY (1100)
 
 /* "Full" is 2630, not the 2700 rail. A cell on charge never reaches the rail
  * voltage: measured healthy cells sit 21-51 mV below it whenever another
