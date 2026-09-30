@@ -34,9 +34,13 @@
  *     TBD).
  *   - J1: USB-C, wired directly to the MCU's native USB pins (PC16/PC17)
  *     for power (+5V), to WCH's USB ISP bootloader (see README "Flashing"),
- *     and now also to two USB-CDC virtual COM ports (lib/usb_cdc/, one
- *     composite device); only USB_CDC_REPORT_PORT is used so far, to
- *     report battery voltages to a connected host.
+ *     and to two USB-CDC virtual COM ports (lib/usb_cdc/, one composite
+ *     device): USB_CDC_REPORT_PORT carries the host command protocol (see
+ *     PROTOCOL.md and Protocol_Service() below) - request/response control
+ *     of per-channel measurement/enable/charge/monitor, plus the
+ *     button-triggered channel scan's output, now sent as unsolicited
+ *     "!..." events on the same port; USB_CDC_UART_BRIDGE_PORT is a
+ *     transparent bridge to the program connector's UART.
  *
  * Pressing the user button (SW1/PA4, debounced EXTI4 interrupt) triggers a
  * one-shot scan of all 10 battery channels: for each channel in turn, the
@@ -59,6 +63,10 @@
  */
 
 #include <ch32x035.h> /* both X033 and X035 */
+
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "ch446q.h"
 #include "debug.h"
@@ -193,8 +201,24 @@ static const uint8_t channel_to_x[NUM_CHANNELS] = {
 };
 #define MUX_Y_BAT_MON (1) /* CH446Q Y1 = BAT_MON, feeds the buffer op-amp (U3) -> PA0 */
 #define MUX_Y_CHARGER (0) /* CH446Q Y0 = charger output, see Mux_Connect_Charger() */
+#define MUX_Y_EXT_MON (7) /* CH446Q Y7 = EXT_MON, broken out to test header P1 */
 
 static uint16_t channel_mv[NUM_CHANNELS];
+
+/* Which channels should be connected to the charger (Y0) whenever they
+ * aren't being measured/monitored - defaults to "every channel" (matching
+ * Mux_Connect_Charger()'s startup/button-scan behavior), updated by the
+ * CHARGE command (Protocol_Cmd_Charge()) and consulted by
+ * Measure_Channel_mV()/Protocol_Cmd_Monitor() to restore a channel's
+ * charger connection afterward. A channel can't be both charging and
+ * measured/monitored at once - see PROTOCOL.md. */
+static uint16_t g_charge_mask = (1u << NUM_CHANNELS) - 1;
+
+/* Channel currently connected to the external-monitor header (Y7,
+ * EXT_MON), or -1 if none - see Protocol_Cmd_Monitor(). Only one channel
+ * can be monitored at a time, and MEAS refuses to run while this is set -
+ * see Protocol_Cmd_Meas(). */
+static int8_t g_monitor_channel = -1;
 
 /* Set by EXTI7_0_IRQHandler() on a debounced user-button press; consumed
  * (and cleared) by the main loop, which then runs the channel scan. */
@@ -623,6 +647,350 @@ static void Uart_Bridge_Service(void)
 }
 
 /* -----------------------------------------------------------------------
+ * Host command protocol (USB_CDC_REPORT_PORT): see PROTOCOL.md for the
+ * request/response wire format. Protocol_Service() (called every main loop
+ * iteration, alongside USB_CDC_Poll()) accumulates incoming bytes into a
+ * line buffer and dispatches one full line at a time; every command below
+ * is a short, blocking hardware operation, same as the rest of this file's
+ * mux/ADC/GPIO helpers.
+ * -----------------------------------------------------------------------
+ */
+
+#define PROTOCOL_LINE_MAX  (64)
+#define PROTOCOL_CHARGE_MASK_MAX ((1u << NUM_CHANNELS) - 1) /* 0x3FF: one bit per channel */
+
+static char protocol_line_buf[PROTOCOL_LINE_MAX];
+static uint8_t protocol_line_len = 0;
+
+/* Writes "<tag> <status> <fmt...>\r\n" to the host (fmt/... may be omitted
+ * with fmt == NULL for a bare "<tag> <status>"). Used for command
+ * responses; see Protocol_Send_Event() for unsolicited "!..." lines. */
+static void Protocol_Send(const char *tag, const char *status, const char *fmt, ...)
+{
+    char line[PROTOCOL_LINE_MAX];
+    int len = snprintf(line, sizeof(line), "%s %s", tag, status);
+
+    if (fmt != NULL && len > 0 && (size_t)len < sizeof(line))
+    {
+        va_list ap;
+        line[len++] = ' ';
+        va_start(ap, fmt);
+        len += vsnprintf(&line[len], sizeof(line) - (size_t)len, fmt, ap);
+        va_end(ap);
+    }
+
+    if (len > 0 && (size_t)len < (sizeof(line) - 2))
+    {
+        line[len++] = '\r';
+        line[len++] = '\n';
+        USB_CDC_Write(USB_CDC_REPORT_PORT, (uint8_t *)line, (uint16_t)len);
+    }
+}
+
+/* Writes "!<fmt...>\r\n" - an unsolicited event line, not a response to any
+ * request (see Run_Channel_Scan()'s "!MEAS"/"!SCAN_DONE" below). */
+static void Protocol_Send_Event(const char *fmt, ...)
+{
+    char line[PROTOCOL_LINE_MAX];
+    va_list ap;
+
+    line[0] = '!';
+    va_start(ap, fmt);
+    int len = 1 + vsnprintf(&line[1], sizeof(line) - 1, fmt, ap);
+    va_end(ap);
+
+    if (len > 0 && (size_t)len < (sizeof(line) - 2))
+    {
+        line[len++] = '\r';
+        line[len++] = '\n';
+        USB_CDC_Write(USB_CDC_REPORT_PORT, (uint8_t *)line, (uint16_t)len);
+    }
+}
+
+/* Returns the next space-separated token from *cursor (NULL if none left),
+ * null-terminating it in place and advancing *cursor past it. */
+static char *Protocol_Next_Token(char **cursor)
+{
+    char *s = *cursor;
+
+    while (*s == ' ')
+    {
+        s++;
+    }
+    if (*s == '\0')
+    {
+        *cursor = s;
+        return NULL;
+    }
+
+    char *tok = s;
+    while (*s != '\0' && *s != ' ')
+    {
+        s++;
+    }
+    if (*s == ' ')
+    {
+        *s = '\0';
+        s++;
+    }
+
+    *cursor = s;
+    return tok;
+}
+
+/* Parses tok as an unsigned integer in the given base, rejecting empty
+ * tokens and anything with trailing garbage (a partial number). */
+static uint8_t Protocol_Parse_Uint(const char *tok, int base, unsigned long max, unsigned long *out)
+{
+    if (tok == NULL || *tok == '\0')
+    {
+        return 0;
+    }
+
+    char *end;
+    unsigned long v = strtoul(tok, &end, base);
+    if (*end != '\0' || v > max)
+    {
+        return 0;
+    }
+
+    *out = v;
+    return 1;
+}
+
+/* Blocking measurement of one channel's voltage: temporarily disconnects
+ * just this channel from the charger (Y0) - a channel can't be charging
+ * and measured at once, see PROTOCOL.md - connects it to BAT_MON (Y1),
+ * settles, samples, disconnects it from BAT_MON again, then reconnects it
+ * to the charger only if it's configured to (g_charge_mask). Used by the
+ * MEAS command; Scan_Channel()'s own state machine (see README.md's
+ * "Channel scan") does the equivalent with a full Ch446q_Reset() sweep of
+ * all 10 channels instead, and is left untouched. */
+static uint16_t Measure_Channel_mV(uint8_t channel)
+{
+    Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, 0);
+    Ch446q_Write(channel_to_x[channel], MUX_Y_BAT_MON, 1);
+    Delay_Ms(MUX_SETTLE_MS);
+
+    uint16_t mv = Bat_Mon_Read_mV_Averaged(CHANNEL_SCAN_SAMPLES);
+
+    Ch446q_Write(channel_to_x[channel], MUX_Y_BAT_MON, 0);
+    if (g_charge_mask & (1u << channel))
+    {
+        Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, 1);
+    }
+
+    return mv;
+}
+
+static void Protocol_Cmd_Meas(const char *tag, char *cursor)
+{
+    unsigned long channel;
+
+    if (!Protocol_Parse_Uint(Protocol_Next_Token(&cursor), 10, NUM_CHANNELS - 1, &channel))
+    {
+        Protocol_Send(tag, "ERR", "RANGE bad channel");
+        return;
+    }
+
+    if (g_monitor_channel >= 0)
+    {
+        /* Only one channel at a time can be measured or monitored. */
+        Protocol_Send(tag, "ERR", "BUSY channel %d is connected to the external monitor", g_monitor_channel);
+        return;
+    }
+
+    uint16_t mv = Measure_Channel_mV((uint8_t)channel);
+
+    Protocol_Send(tag, "OK", "%u %u", (unsigned)channel, (unsigned)mv);
+}
+
+static void Protocol_Cmd_Enable(const char *tag, char *cursor)
+{
+    unsigned long channel, state;
+
+    if (!Protocol_Parse_Uint(Protocol_Next_Token(&cursor), 10, NUM_CHANNELS - 1, &channel) ||
+        !Protocol_Parse_Uint(Protocol_Next_Token(&cursor), 10, 1, &state))
+    {
+        Protocol_Send(tag, "ERR", "RANGE bad channel or state");
+        return;
+    }
+
+    GPIO_WriteBit(channel_enable[channel].port, channel_enable[channel].pin, state ? Bit_SET : Bit_RESET);
+
+    Protocol_Send(tag, "OK", "%u %u", (unsigned)channel, (unsigned)state);
+}
+
+static void Protocol_Cmd_Charge(const char *tag, char *cursor)
+{
+    unsigned long mask, state;
+
+    if (!Protocol_Parse_Uint(Protocol_Next_Token(&cursor), 16, PROTOCOL_CHARGE_MASK_MAX, &mask) ||
+        !Protocol_Parse_Uint(Protocol_Next_Token(&cursor), 10, 1, &state))
+    {
+        Protocol_Send(tag, "ERR", "RANGE bad mask or state");
+        return;
+    }
+
+    if (state && g_monitor_channel >= 0 && (mask & (1u << g_monitor_channel)))
+    {
+        /* A channel can't be charging and monitored at once. */
+        Protocol_Send(tag, "ERR", "BUSY channel %d is connected to the external monitor", g_monitor_channel);
+        return;
+    }
+
+    for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++)
+    {
+        if (mask & (1u << channel))
+        {
+            Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, (uint8_t)state);
+            if (state)
+            {
+                g_charge_mask |= (1u << channel);
+            }
+            else
+            {
+                g_charge_mask &= (uint16_t)~(1u << channel);
+            }
+        }
+    }
+
+    Protocol_Send(tag, "OK", "%03X %u", (unsigned)mask, (unsigned)state);
+}
+
+static void Protocol_Cmd_Monitor(const char *tag, char *cursor)
+{
+    unsigned long channel, state;
+
+    if (!Protocol_Parse_Uint(Protocol_Next_Token(&cursor), 10, NUM_CHANNELS - 1, &channel) ||
+        !Protocol_Parse_Uint(Protocol_Next_Token(&cursor), 10, 1, &state))
+    {
+        Protocol_Send(tag, "ERR", "RANGE bad channel or state");
+        return;
+    }
+
+    if (state)
+    {
+        /* Only one channel can be connected to EXT_MON (Y7) at a time -
+         * switch it over rather than stacking crosspoints. */
+        if (g_monitor_channel >= 0 && g_monitor_channel != (int8_t)channel)
+        {
+            Ch446q_Write(channel_to_x[g_monitor_channel], MUX_Y_EXT_MON, 0);
+        }
+        /* A channel can't be charging and monitored at once. */
+        Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, 0);
+        Ch446q_Write(channel_to_x[channel], MUX_Y_EXT_MON, 1);
+        g_monitor_channel = (int8_t)channel;
+    }
+    else
+    {
+        Ch446q_Write(channel_to_x[channel], MUX_Y_EXT_MON, 0);
+        if (g_monitor_channel == (int8_t)channel)
+        {
+            g_monitor_channel = -1;
+        }
+        if (g_charge_mask & (1u << channel))
+        {
+            Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, 1);
+        }
+    }
+
+    Protocol_Send(tag, "OK", "%u %u", (unsigned)channel, (unsigned)state);
+}
+
+static void Protocol_Cmd_Ping(const char *tag, char *cursor)
+{
+    (void)cursor;
+    Protocol_Send(tag, "OK", "PONG");
+}
+
+static void Protocol_Dispatch(const char *tag, char *cursor)
+{
+    char *cmd = Protocol_Next_Token(&cursor);
+
+    if (cmd == NULL)
+    {
+        Protocol_Send(tag, "ERR", "PARSE missing command");
+    }
+    else if (strcmp(cmd, "MEAS") == 0)
+    {
+        Protocol_Cmd_Meas(tag, cursor);
+    }
+    else if (strcmp(cmd, "ENABLE") == 0)
+    {
+        Protocol_Cmd_Enable(tag, cursor);
+    }
+    else if (strcmp(cmd, "CHARGE") == 0)
+    {
+        Protocol_Cmd_Charge(tag, cursor);
+    }
+    else if (strcmp(cmd, "MONITOR") == 0)
+    {
+        Protocol_Cmd_Monitor(tag, cursor);
+    }
+    else if (strcmp(cmd, "PING") == 0)
+    {
+        Protocol_Cmd_Ping(tag, cursor);
+    }
+    else
+    {
+        Protocol_Send(tag, "ERR", "CMD unknown command");
+    }
+}
+
+/* Parses one complete, null-terminated request line (no trailing \r\n) and
+ * dispatches it, or ignores it if it's not a ">"-prefixed request (e.g.
+ * stray blank lines). */
+static void Protocol_Process_Line(char *line)
+{
+    if (line[0] != '>')
+    {
+        return;
+    }
+
+    char *cursor = line + 1;
+    char *tag = Protocol_Next_Token(&cursor);
+    if (tag == NULL)
+    {
+        Protocol_Send("-", "ERR", "PARSE missing tag");
+        return;
+    }
+
+    Protocol_Dispatch(tag, cursor);
+}
+
+/* Drains USB_CDC_REPORT_PORT's RX ring one byte at a time into
+ * protocol_line_buf, dispatching each complete "\n"-terminated line. Call
+ * every main-loop iteration, same as USB_CDC_Poll(). Lines longer than
+ * PROTOCOL_LINE_MAX-1 are dropped and resynced on the next '\n'. */
+static void Protocol_Service(void)
+{
+    uint8_t byte;
+
+    while (USB_CDC_Read(USB_CDC_REPORT_PORT, &byte, 1) == 1)
+    {
+        if (byte == '\n')
+        {
+            if (protocol_line_len > 0 && protocol_line_buf[protocol_line_len - 1] == '\r')
+            {
+                protocol_line_len--;
+            }
+            protocol_line_buf[protocol_line_len] = '\0';
+            Protocol_Process_Line(protocol_line_buf);
+            protocol_line_len = 0;
+        }
+        else if (protocol_line_len < (PROTOCOL_LINE_MAX - 1))
+        {
+            protocol_line_buf[protocol_line_len++] = (char)byte;
+        }
+        else
+        {
+            protocol_line_len = 0; /* line too long: drop it, resync on the next '\n' */
+        }
+    }
+}
+
+/* -----------------------------------------------------------------------
  * Channel scan: triggered by the user button (see Button_EXTI_Init() and
  * g_scan_requested). Steps mirror the per-channel state machine below.
  * -----------------------------------------------------------------------
@@ -690,12 +1058,7 @@ static void Scan_Channel(uint8_t channel)
 
                 if (USB_CDC_IsOpen(USB_CDC_REPORT_PORT))
                 {
-                    char line[32];
-                    int len = snprintf(line, sizeof(line), "CH%u %u mV\r\n", (unsigned)channel, (unsigned)mv);
-                    if (len > 0)
-                    {
-                        USB_CDC_Write(USB_CDC_REPORT_PORT, (uint8_t *)line, (uint16_t)len);
-                    }
+                    Protocol_Send_Event("MEAS %u %u", (unsigned)channel, (unsigned)mv);
                 }
                 USB_CDC_Poll(); /* flush this channel's report before moving on */
 
@@ -711,7 +1074,10 @@ static void Scan_Channel(uint8_t channel)
 }
 
 /* After a scan finishes, reconnects every BAT.CHx channel to the charger
- * output (Y0) so all connected ITEN cells resume charging between scans. */
+ * output (Y0) so all connected ITEN cells resume charging between scans.
+ * This is an unconditional "charge everything" - the CH446Q reset it starts
+ * with also drops any host-protocol MONITOR connection, so it resets
+ * g_charge_mask/g_monitor_channel (see PROTOCOL.md) to match. */
 static void Mux_Connect_Charger(void)
 {
     Ch446q_Reset();          /* 1. disable all outputs */
@@ -723,6 +1089,9 @@ static void Mux_Connect_Charger(void)
          * the CH446Q's STB pulse does both atomically per crosspoint. */
         Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, 1);
     }
+
+    g_charge_mask = (1u << NUM_CHANNELS) - 1;
+    g_monitor_channel = -1;
 }
 
 /* 9. Sweep every channel in turn, then resume charging on all of them. */
@@ -734,6 +1103,10 @@ static void Run_Channel_Scan(void)
     }
 
     Mux_Connect_Charger();
+    if (USB_CDC_IsOpen(USB_CDC_REPORT_PORT))
+    {
+        Protocol_Send_Event("SCAN_DONE");
+    }
 
     /* Start (or restart) the VU-meter display timeout - see
      * vu_meter_off_in_ms's decrement in the main loop. */
@@ -786,6 +1159,7 @@ int main(void)
     {
         USB_CDC_Poll();
         Uart_Bridge_Service();
+        Protocol_Service();
 
         if (g_scan_requested)
         {

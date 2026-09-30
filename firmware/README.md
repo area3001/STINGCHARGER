@@ -24,8 +24,10 @@ Sting Charger is a 10-channel battery charger/monitor controller:
   (`EN0`..`EN9`) intended to gate charging on a separate board.
 * A USB-C connector (J1) wired to the MCU's native USB pins for power, ISP
   flashing (see "Flashing" below), and a USB-CDC (virtual COM port) driver
-  (`lib/usb_cdc/`) exposing two virtual COM ports: one reports channel-scan
-  results, the other is a transparent byte-for-byte bridge to USART3/P3 (so
+  (`lib/usb_cdc/`) exposing two virtual COM ports: one carries a
+  request/response host command protocol (measure/enable/charge/monitor a
+  channel, plus the channel-scan results) - see "Host command protocol"
+  below - the other is a transparent byte-for-byte bridge to USART3/P3 (so
   a host can talk to whatever's on the program connector over USB instead
   of needing its own UART adapter) - see `lib/usb_cdc/README.md` and
   "UART <-> USB bridge" below.
@@ -151,10 +153,11 @@ For each of the 10 channels, in order:
 5. Take `CHANNEL_SCAN_SAMPLES` (16) back-to-back ADC readings and average
    them (`Bat_Mon_Read_mV_Averaged()`).
 6. Report the result: if a USB host is connected (`USB_CDC_IsOpen()`), write
-   a `CH<n> <mV> mV\r\n` line over USB-CDC; set that channel's 3 LEDs as a
-   VU meter (`Set_Channel_VU_Meter()` - 0..3 of them lit, proportional to
-   how full the reading is between `BATTERY_MV_EMPTY` and
-   `BATTERY_MV_FULL`, colored red/yellow/green same as before).
+   a `!MEAS <n> <mV>` event line over USB-CDC (see "Host command protocol"
+   below); set that channel's 3 LEDs as a VU meter (`Set_Channel_VU_Meter()`
+   - 0..3 of them lit, proportional to how full the reading is between
+   `BATTERY_MV_EMPTY` and `BATTERY_MV_FULL`, colored red/yellow/green same
+   as before).
 
 Once all 10 channels have been measured, `Run_Channel_Scan()` calls
 `Mux_Connect_Charger()`: disable every crosspoint, wait `MUX_SETTLE_MS`,
@@ -180,6 +183,16 @@ timer to make the `MUX_SETTLE_MS` waits non-blocking (see "Status"). `main()`
 also calls `Mux_Connect_Charger()` once at startup (right after
 `Ch446q_Init()`), so every channel charges by default from power-up, not
 just after the first button press.
+
+### Host command protocol
+
+`USB_CDC_REPORT_PORT` (`main.c`, instance `0`) carries a line-based
+request/response protocol - a host sends `MEAS`/`ENABLE`/`CHARGE`/`MONITOR`/
+`PING` commands and gets a matching response, and the button-triggered
+channel scan above sends its `!MEAS`/`!SCAN_DONE` results as unsolicited
+events on the same port. See [`PROTOCOL.md`](PROTOCOL.md) for the full wire
+format, and [`webapp/`](webapp/) for a browser (Web Serial API) client that
+speaks it - `Protocol_Service()` in `main.c` implements the device side.
 
 ### UART <-> USB bridge
 
