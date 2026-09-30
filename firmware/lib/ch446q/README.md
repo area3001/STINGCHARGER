@@ -114,10 +114,36 @@ RISC8B manual (both in `openwch/ch32x035` under `EVT/EXAM/PIOC/`):
 * **The prologue matches** - same `ORG`/`DW`/`JMP MCU_START`/`DW 0x0FFF`,
   and `CLK_10`/`DELAY_US` are copied verbatim from the vendor example.
 
-The live difference is the **bit loop**. `PIOC_IIC` synchronises each bit on
-`WAITB WB_PORT_XOR0_1` / `WB_PORT_XOR0_0`, while this program free-runs on
-`CALL DELAY_US`. Whether a free-running loop is legal here, and whether
-`BS SFR_SYS_CFG,SB_INT_REQ` is the sanctioned way to signal completion, are
-the questions to take to `PIOC-EN.pdf` next. Note that *no* edges appear on
-DAT/CS-CK, so whatever is wrong prevents the program from running at all
-rather than corrupting what it shifts.
+* **The assembler is not the fault.** `risc8b_asm.py` reproduces WCH's
+  shipped `PIOC_IIC.BIN` byte-for-byte, all 980 bytes, from their own
+  source. (It does have one limitation, found doing that: it cannot parse a
+  label alone on its own line. No program here has one.)
+* **`BS SFR_SYS_CFG,SB_INT_REQ` is the right completion signal** - it is
+  what `PIOC_IIC` and `RGB1W` both use.
+* **The USB stack is not being excluded from the build.** Both backends link
+  identical symbol sets: 265 symbols, 37 of them USB/CDC, no difference. The
+  missing enumeration is a runtime hang, not a link-time omission.
+
+One real bug was found and fixed along the way. `SFR_PORT_DIR` is 1 for
+output and 0 for input - `PIOC-EN.pdf` 5.8 says "the default direction after
+reset is input", and `RGB1W.ASM` annotates `BS` as `;LOW` (driving) against
+`BC` as `;PULLUP`. `MCU_START` used `BC` on both direction bits while its
+comment claimed push-pull output, so the program ran with IO0/IO1 as inputs
+and drove nothing. **Fixing it does not make the backend boot**, so it was
+not the whole story, but it would have produced a silent no-op even once the
+hang is solved.
+
+**Two leads remain, both differences from the vendor example:**
+
+1. **WCH enable the PIOC interrupt and we do not.** `PIOC_INIT()` calls
+   `NVIC_EnableIRQ(PIOC_IRQn)` and handles completion in `PIOC_IRQHandler`;
+   `Ch446q_Write()` instead polls `R8_SYS_CFG & RB_INT_REQ` with the
+   interrupt never armed. If that status bit only becomes visible to the
+   master when the interrupt path is enabled, polling would never see it -
+   which is exactly the observed hang.
+2. **We enable a clock they do not.** `Ch446q_Init()` calls
+   `RCC_AHBPeriphClockCmd(RCC_AHBPeriph_IO2W, ENABLE)`, which appears
+   nowhere in `PIOC_IIC`. Their GPIO configuration is otherwise identical to
+   ours line for line.
+
+Each is one flash to test.

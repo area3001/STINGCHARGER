@@ -53,8 +53,13 @@ DELAY_US:           CALL  CLK_10
                     JNZ   DELAY_US
                     RET
 ;
-MCU_START:          BC    SFR_PORT_DIR,SB_PORT_DIR0    ; IO0 (DAT)   = push-pull output
-                    BC    SFR_PORT_DIR,SB_PORT_DIR1    ; IO1 (CS/CK) = push-pull output
+; SFR_PORT_DIR: 1 = output, 0 = input. "The default direction after reset is
+; input" (PIOC-EN.pdf 5.8), and WCH's own 1-Wire example annotates
+; BS SFR_PORT_DIR,SB_PORT_DIR0 as "LOW" (driving) against
+; BC ... as "PULLUP" (released). This used to use BC for both, which left
+; IO0/IO1 as inputs - so the program ran but drove nothing.
+MCU_START:          BS    SFR_PORT_DIR,SB_PORT_DIR0    ; IO0 (DAT)   = output
+                    BS    SFR_PORT_DIR,SB_PORT_DIR1    ; IO1 (CS/CK) = output
                     BC    SFR_PORT_IO,SB_PORT_OUT1      ; CS/CK idle low
 ;
 MUX_LOOP:           WAITB WB_DATA_MW_SR_1               ; wait for the main CPU to kick a shift
