@@ -90,19 +90,33 @@ anyone else's.
 
 ### `MEAS <ch>` - measure a channel's voltage
 
-Disconnects just that channel from the charger, connects it to `BAT_MON`,
-settles, samples, disconnects it from `BAT_MON` again, then reconnects it
-to the charger if it's configured to charge (see "exclusivity" below).
-Every other channel is left untouched throughout.
+Disconnects just that channel from the charger, drains its node, connects it
+to `BAT_MON`, settles, samples, disconnects it from `BAT_MON` again, then
+reconnects it to the charger if it's configured to charge (see "exclusivity"
+below). Every other channel is left untouched throughout.
 
 - `ch`: `0`-`9`.
-- Response: `<tag> OK <ch> <mv>` - `mv` is millivolts, decimal.
+- Response: `<tag> OK <ch> <mv> <counts>` - `mv` is millivolts, `counts` the
+  raw averaged ADC reading, both decimal.
 - `BUSY` if any channel is currently connected to the external monitor.
 
 ```
 > >1 MEAS 3
-< 1 OK 3 2431
+< 1 OK 3 2431 3687
 ```
+
+**Why the node is drained first.** The X node holds its charge once it is off
+the rail, and nothing on the board pulls it down, so without a drain an empty
+slot - or one behind a bad contact - reports whatever the previous channel
+measured. The drain is a brief connection to the 100 kΩ on the test header. A
+cell that is present drives the node back to its own voltage in microseconds,
+so this costs nothing in accuracy and makes an absent channel read a true zero.
+
+**Why counts are reported as well as millivolts.** The ADC's reference is VDD,
+which is the same 2.7 V rail the cells charge from. A sagging rail therefore
+moves the reference with the signal, which the board cannot see, and makes
+readings come out *high* rather than low. Raw counts let a recorded log be
+reinterpreted once that is characterised; millivolts alone cannot be undone.
 
 ### `ENABLE <ch> <0|1>` - toggle a channel's enable pin
 

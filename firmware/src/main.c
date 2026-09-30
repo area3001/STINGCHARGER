@@ -203,6 +203,13 @@ static const uint8_t channel_to_x[NUM_CHANNELS] = {
 #define MUX_Y_CHARGER (0) /* CH446Q Y0 = charger output, see Mux_Connect_Charger() */
 #define MUX_Y_EXT_MON (7) /* CH446Q Y7 = EXT_MON, broken out to test header P1 */
 
+/* Where Measure_Channel_mV() drains a channel's node before reading it. On this
+ * board that is EXT_MON, because the 100k across P1 is the only defined pull-down
+ * on the X side; a revision that gives the drain its own output should point this
+ * at it and leave EXT_MON as the pure observation point it was meant to be. */
+#define MUX_Y_DRAIN   MUX_Y_EXT_MON
+#define NODE_DRAIN_US (50)
+
 static uint16_t channel_mv[NUM_CHANNELS];
 
 /* Which channels should be connected to the charger (Y0) whenever they
@@ -455,7 +462,7 @@ static uint16_t Bat_Mon_Read_Raw(void)
 
 /* Averages `samples` back-to-back single-shot reads of the currently
  * mux-selected channel and converts the result to millivolts. */
-static uint16_t Bat_Mon_Read_mV_Averaged(uint8_t samples)
+static uint16_t Bat_Mon_Read_Counts_Averaged(uint8_t samples)
 {
     uint32_t sum = 0;
 
@@ -464,7 +471,17 @@ static uint16_t Bat_Mon_Read_mV_Averaged(uint8_t samples)
         sum += Bat_Mon_Read_Raw();
     }
 
-    return (uint16_t)(((sum / samples) * ADC_VREF_MV) / 4095);
+    return (uint16_t)(sum / samples);
+}
+
+static uint16_t Bat_Mon_Counts_To_mV(uint16_t counts)
+{
+    return (uint16_t)(((uint32_t)counts * ADC_VREF_MV) / 4095);
+}
+
+static uint16_t Bat_Mon_Read_mV_Averaged(uint8_t samples)
+{
+    return Bat_Mon_Counts_To_mV(Bat_Mon_Read_Counts_Averaged(samples));
 }
 
 /* -----------------------------------------------------------------------
@@ -766,13 +783,34 @@ static uint8_t Protocol_Parse_Uint(const char *tok, int base, unsigned long max,
  * MEAS command; Scan_Channel()'s own state machine (see README.md's
  * "Channel scan") does the equivalent with a full Ch446q_Reset() sweep of
  * all 10 channels instead, and is left untouched. */
-static uint16_t Measure_Channel_mV(uint8_t channel)
+static uint16_t Measure_Channel_mV(uint8_t channel, uint16_t *counts_out)
 {
     Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, 0);
+
+    /* Drain the node before reading it. Without this an empty slot, or one
+     * behind a bad contact, reports whatever the previous channel measured -
+     * the X node holds its charge and nothing pulls it down. Y7 reaches the
+     * 100k on the test header, which is there for exactly this; a cell that is
+     * present drives the node back to its own voltage in microseconds, so the
+     * drain costs nothing in accuracy.
+     *
+     * If that resistor is not populated this is a no-op rather than an error,
+     * and a board revision that gives the drain its own mux output only needs
+     * MUX_Y_DRAIN pointed at it. */
+    Ch446q_Write(channel_to_x[channel], MUX_Y_DRAIN, 1);
+    Delay_Us(NODE_DRAIN_US);
+    Ch446q_Write(channel_to_x[channel], MUX_Y_DRAIN, 0);
+
     Ch446q_Write(channel_to_x[channel], MUX_Y_BAT_MON, 1);
     Delay_Ms(MUX_SETTLE_MS);
 
-    uint16_t mv = Bat_Mon_Read_mV_Averaged(CHANNEL_SCAN_SAMPLES);
+    uint16_t counts = Bat_Mon_Read_Counts_Averaged(CHANNEL_SCAN_SAMPLES);
+    uint16_t mv = Bat_Mon_Counts_To_mV(counts);
+
+    if (counts_out != 0)
+    {
+        *counts_out = counts;
+    }
 
     Ch446q_Write(channel_to_x[channel], MUX_Y_BAT_MON, 0);
     if (g_charge_mask & (1u << channel))
@@ -800,9 +838,14 @@ static void Protocol_Cmd_Meas(const char *tag, char *cursor)
         return;
     }
 
-    uint16_t mv = Measure_Channel_mV((uint8_t)channel);
+    uint16_t counts = 0;
+    uint16_t mv = Measure_Channel_mV((uint8_t)channel, &counts);
 
-    Protocol_Send(tag, "OK", "%u %u", (unsigned)channel, (unsigned)mv);
+    /* Counts as well as millivolts: the ADC's reference is VDD, which is the
+     * same 2.7 V rail the cells charge from, so a sagging rail makes readings
+     * come out high. Raw counts let a log be reinterpreted once that is
+     * characterised; millivolts alone cannot be undone. */
+    Protocol_Send(tag, "OK", "%u %u %u", (unsigned)channel, (unsigned)mv, (unsigned)counts);
 }
 
 static void Protocol_Cmd_Enable(const char *tag, char *cursor)
@@ -1086,11 +1129,19 @@ static void Mux_Connect_Charger(void)
     for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++)
     {
         /* 3+4. connect *and* enable BAT.CH<n> -> Y0: as in Scan_Channel(),
-         * the CH446Q's STB pulse does both atomically per crosspoint. */
-        Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, 1);
+         * the CH446Q's STB pulse does both atomically per crosspoint.
+         *
+         * Only channels the mask selects. This used to reconnect all ten and
+         * reset g_charge_mask, which silently undid every CHARGE <mask> 0 on
+         * the next scan - and a scan is what the button triggers. A channel is
+         * excluded for a reason (a cell that fails on charge, or one being kept
+         * for analysis), so the exclusion has to outlive a button press. */
+        uint8_t on = (uint8_t)((g_charge_mask >> channel) & 1u);
+
+        Ch446q_Write(channel_to_x[channel], MUX_Y_CHARGER, on);
     }
 
-    g_charge_mask = (1u << NUM_CHANNELS) - 1;
+    /* The reset above opened Y7 along with everything else. */
     g_monitor_channel = -1;
 }
 
