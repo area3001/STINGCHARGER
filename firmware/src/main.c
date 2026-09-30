@@ -1145,6 +1145,7 @@ typedef enum
 {
     SCAN_STATE_MUX_DISABLE = 0, /* 1. disable all CH446Q outputs */
     SCAN_STATE_SETTLE_DISABLE,  /* 2. wait MUX_SETTLE_MS */
+    SCAN_STATE_DRAIN,           /* 2b. pull the X node down before believing it */
     SCAN_STATE_MUX_CONNECT,     /* 3+4. connect BAT.CH<n> -> BAT_MON and enable it */
     SCAN_STATE_SETTLE_CONNECT,  /* 5. wait MUX_SETTLE_MS to let it settle */
     SCAN_STATE_SAMPLE,          /* 6+7. average multiple ADC reads */
@@ -1174,6 +1175,24 @@ static void Scan_Channel(uint8_t channel)
 
             case SCAN_STATE_SETTLE_DISABLE:
                 Delay_Ms(MUX_SETTLE_MS);
+                state = SCAN_STATE_DRAIN;
+                break;
+
+            case SCAN_STATE_DRAIN:
+                /* Same reason as Measure_Channel_mV(): an empty slot, or one
+                 * behind a bad contact, otherwise reports whatever charge is
+                 * left on the X node. Nothing pulls it down, and the charger is
+                 * reconnected to every channel between scans, so each press of
+                 * the button samples a node that was freshly charged - readings
+                 * climb with repeated scans and an unpopulated channel can show
+                 * a full cell. A present cell drives the node back to its own
+                 * voltage in microseconds, so this costs nothing in accuracy.
+                 *
+                 * As there, this is a no-op rather than an error if the 100k on
+                 * the test header is not populated. */
+                Ch446q_Write(channel_to_x[channel], MUX_Y_DRAIN, 1);
+                Delay_Us(NODE_DRAIN_US);
+                Ch446q_Write(channel_to_x[channel], MUX_Y_DRAIN, 0);
                 state = SCAN_STATE_MUX_CONNECT;
                 break;
 
