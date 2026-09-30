@@ -139,6 +139,25 @@
  * this at 65 seconds. */
 #define DUMMY_LOAD_TOGGLE_INTERVAL_S (5)
 
+/* The dummy load exists to keep a USB power bank awake, and it has to be HELD
+ * while charging rather than blinked.
+ *
+ * Ten solid-state cells take milliamps only briefly - they reach most of their
+ * charge within minutes - after which the whole panel falls to microamps. That
+ * is far below the load at which a bank concludes nothing is connected, and
+ * banks switch off under negligible load by design, under the power-saving
+ * rules they are sold to. Observed: a bank charging a panel of empty tags shut
+ * itself off partway through.
+ *
+ * What makes that bad rather than merely inconvenient is that the panel then
+ * feeds the board backwards through the charge rail - a charged panel with no
+ * USB cable attached still lights the LEDs - so a stalled charger looks exactly
+ * like a working one while the cells drain.
+ *
+ * A load that is on for five seconds and off for five is off for half the time,
+ * and a bank only has to notice once. So it follows the charge state. */
+static void Dummy_Load_Update(void);
+
 /* Battery voltage window used to pick a channel LED color/VU level: the
  * ITEN PWY0150S/0250S/1500S cells (Datasheets/ITEN Battery/) all spec a
  * 1.5-2.7V charge-discharge range. The MCU (and so the ADC and the BAT_MON
@@ -693,6 +712,11 @@ static void Uart_Bridge_Service(void)
 static char protocol_line_buf[PROTOCOL_LINE_MAX];
 static uint8_t protocol_line_len = 0;
 
+/* Set when a line outruns the buffer. Everything up to the next '\n' is then
+ * discarded, because otherwise the TAIL of an over-long line is parsed as if
+ * it were a command in its own right. */
+static uint8_t protocol_line_overflow = 0;
+
 /* Writes "<tag> <status> <fmt...>\r\n" to the host (fmt/... may be omitted
  * with fmt == NULL for a bare "<tag> <status>"). Used for command
  * responses; see Protocol_Send_Event() for unsolicited "!..." lines. */
@@ -912,6 +936,9 @@ static void Protocol_Cmd_Charge(const char *tag, char *cursor)
         }
     }
 
+    /* The load follows the charge state, so it has to move with it. */
+    Dummy_Load_Update();
+
     Protocol_Send(tag, "OK", "%03X %u", (unsigned)mask, (unsigned)state);
 }
 
@@ -1028,6 +1055,17 @@ static void Protocol_Service(void)
     {
         if (byte == '\n')
         {
+            if (protocol_line_overflow)
+            {
+                /* Say so. A client that gets no answer at all cannot tell a
+                 * rejected line from a dead link. */
+                Protocol_Send_Event("ERR PARSE line longer than %u bytes, discarded",
+                                    (unsigned)(PROTOCOL_LINE_MAX - 1));
+                protocol_line_overflow = 0;
+                protocol_line_len = 0;
+                continue;
+            }
+
             if (protocol_line_len > 0 && protocol_line_buf[protocol_line_len - 1] == '\r')
             {
                 protocol_line_len--;
@@ -1036,13 +1074,17 @@ static void Protocol_Service(void)
             Protocol_Process_Line(protocol_line_buf);
             protocol_line_len = 0;
         }
+        else if (protocol_line_overflow)
+        {
+            /* Still swallowing an over-long line. */
+        }
         else if (protocol_line_len < (PROTOCOL_LINE_MAX - 1))
         {
             protocol_line_buf[protocol_line_len++] = (char)byte;
         }
         else
         {
-            protocol_line_len = 0; /* line too long: drop it, resync on the next '\n' */
+            protocol_line_overflow = 1;
         }
     }
 }
@@ -1135,6 +1177,13 @@ static void Scan_Channel(uint8_t channel)
  * This is an unconditional "charge everything" - the CH446Q reset it starts
  * with also drops any host-protocol MONITOR connection, so it resets
  * g_charge_mask/g_monitor_channel (see PROTOCOL.md) to match. */
+/* On whenever any channel is charging, off otherwise - the ~53 mA is worth
+ * spending only while there is something to protect. */
+static void Dummy_Load_Update(void)
+{
+    GPIO_WriteBit(DUMMY_LOAD_PORT, DUMMY_LOAD_PIN, g_charge_mask ? Bit_SET : Bit_RESET);
+}
+
 static void Mux_Connect_Charger(void)
 {
     Ch446q_Reset();          /* 1. disable all outputs */
@@ -1157,6 +1206,8 @@ static void Mux_Connect_Charger(void)
 
     /* The reset above opened Y7 along with everything else. */
     g_monitor_channel = -1;
+
+    Dummy_Load_Update();
 }
 
 /* 9. Sweep every channel in turn, then resume charging on all of them. */
@@ -1294,8 +1345,10 @@ void TIM3_IRQHandler(void)
     if (TIM_GetITStatus(TIM3, TIM_IT_Update) != RESET)
     {
         TIM_ClearITPendingBit(TIM3, TIM_IT_Update);
-        GPIO_WriteBit(DUMMY_LOAD_PORT, DUMMY_LOAD_PIN,
-                      GPIO_ReadOutputDataBit(DUMMY_LOAD_PORT, DUMMY_LOAD_PIN) ? Bit_RESET : Bit_SET);
+
+        /* Re-assert rather than toggle. This used to blink the load as a demo
+         * pattern, which defeats its purpose: see Dummy_Load_Update(). */
+        Dummy_Load_Update();
     }
 }
 

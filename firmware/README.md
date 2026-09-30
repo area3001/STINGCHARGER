@@ -41,11 +41,24 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
 * **Charge control logic.** `EN0`..`EN9` are only ever initialized low
   (disabled) at boot. What should drive them (which channels to charge,
   in what order, for how long) is not implemented.
-* **Dummy load.** `PA3`/`DUMMY.LOAD` (T1's gate) is toggled unconditionally
-  every `DUMMY_LOAD_TOGGLE_INTERVAL_S` seconds by `TIM3_IRQHandler()` - this
-  is just a fixed test/demo toggle, not real load control; what should
-  actually trigger it (and for how long) is still undefined (schematic
-  marks this "DUMMY LOAD?").
+* **Dummy load.** `PA3`/`DUMMY.LOAD` (T1's gate) is **held on for as long as
+  any channel is charging**, and off otherwise - `Dummy_Load_Update()`, called
+  wherever the charge mask changes and re-asserted by `TIM3_IRQHandler()`.
+
+  Its job is to keep a USB power bank awake. Ten solid-state cells draw
+  milliamps only briefly - they take most of their charge within minutes -
+  after which the whole panel falls to microamps, far below the load at which a
+  bank concludes nothing is connected. Banks switch off under negligible load
+  by design, under the power-saving rules they are sold to, and one was
+  observed doing exactly that partway through charging a panel of empty tags.
+
+  That matters more than it sounds, because the panel then feeds the board
+  backwards through the charge rail - a charged panel connected with no USB
+  cable at all still lights the LEDs - so a stalled charger looks identical to
+  a working one while the cells drain.
+
+  It was previously toggled every `DUMMY_LOAD_TOGGLE_INTERVAL_S` seconds as a
+  test pattern, which is off half the time; a bank only has to notice once.
 * **Battery voltage calibration.** `Bat_Mon_Read_mV_Averaged()` assumes the
   ADC reference equals `VDD` (+2.7V, from U1) and that the buffer op-amp
   (U3) is unity gain, neither of which has been verified against real
@@ -90,7 +103,7 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
 | PA0 | `BAT_MON_BUFFER` | ADC input, buffered mux output |
 | PA1 | `MUX.RST` | CH446Q reset |
 | PA2 | `MUX.STB` | CH446Q strobe/latch |
-| PA3 | `DUMMY.LOAD` | Dummy-load MOSFET (T1) gate, output; toggled every `DUMMY_LOAD_TOGGLE_INTERVAL_S`s by TIM3 |
+| PA3 | `DUMMY.LOAD` | Dummy-load MOSFET (T1) gate, output; held on while any channel is charging - see TIM3 |
 | PA4 | `BUTTON` | User button (SW1), active low; debounced EXTI4 interrupt triggers a channel scan (see "Channel scan") |
 | PA5, PA6 | - | Unused |
 | PA7 | `LED.DATA` | WS2812 chain (SPI1 MOSI + DMA) |
