@@ -120,11 +120,20 @@ reinterpreted once that is characterised; millivolts alone cannot be undone.
 
 ### `ENABLE <ch> <0|1>` - toggle a channel's enable pin
 
-Directly drives that channel's `EN0`..`EN9` output (program connector P3;
-polarity/consumer TBD, see `README.md`'s "Status" section).
+Drives that channel's enable output on the program connector (P3). Enabling a
+channel powers up the IN100 on that beacon, which starts transmitting; this is
+not charge control, which goes through `Y0`.
 
-- `ch`: `0`-`9`. `1`: `0` (disable) or `1` (enable).
+- `ch`: `0`-`9`, the same channel numbering `MEAS` and `CHARGE` use. `1`: `0`
+  (disable) or `1` (enable).
 - Response: `<tag> OK <ch> <state>`.
+
+**`ch` is a channel, not an `EN` number, and the two run in opposite
+directions.** Measured on hardware: P3 contact 7 carries `EN9` while the flex
+puts beacon 10's enable on that contact, and beacon 10 is charge channel 0. So
+channel 0 is gated by `EN9` and channel 9 by `EN0`. The command takes a channel
+and does the mapping, so `ENABLE 0 1` wakes the same tag that `MEAS 0` reads -
+but anything driving the `EN` lines by another route has to invert.
 
 ```
 > >2 ENABLE 3 1

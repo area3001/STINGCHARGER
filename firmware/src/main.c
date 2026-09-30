@@ -162,16 +162,27 @@ typedef struct
 static ws2812b_color_t leds[LEDS_NUM];
 static uint8_t color_buf[COLOR_BUFFER_LEN] = {0};
 
-/* Per-channel enable output, routed to the program connector (P3) as
- * EN0..EN9. Purpose/polarity TBD (schematic marks this "MOSFET?"); for now
- * these are only ever driven low (disabled) at init - see README.md.
+/* Enable outputs, routed to the program connector (P3) as EN0..EN9. Each one
+ * enables the IN100 on its beacon, which powers up and starts transmitting.
+ * They are not charge control - charging is done entirely through Y0.
+ *
+ * INDEXED BY EN NUMBER, NOT BY CHANNEL. The enable tail runs opposite to the
+ * charge tail. Measured on hardware: P3 contact 7 carries EN9 and contact 16
+ * carries EN0, while the flex puts beacon 10's enable on contact 7 - and
+ * beacon 10 is charge channel 0 (P2 pin 5, BAT.CH0, confirmed by injecting a
+ * known voltage and seeing which tag responded). So channel 0 is gated by EN9
+ * and channel 9 by EN0.
+ *
+ * Use CHANNEL_ENABLE() to reach a channel's enable. Indexing this array with a
+ * channel number gates the mirror-image tag, which is a mistake that looks
+ * entirely reasonable in a code review.
  */
 static const struct
 {
     GPIO_TypeDef *port;
     uint16_t pin;
 } channel_enable[NUM_CHANNELS] = {
-    {GPIOB, GPIO_Pin_5},  /* EN0 */
+    {GPIOB, GPIO_Pin_5},  /* EN0 - channel 9, beacon 1 */
     {GPIOB, GPIO_Pin_6},  /* EN1 */
     {GPIOB, GPIO_Pin_7},  /* EN2 */
     {GPIOB, GPIO_Pin_8},  /* EN3 */
@@ -180,8 +191,11 @@ static const struct
     {GPIOB, GPIO_Pin_11}, /* EN6 */
     {GPIOB, GPIO_Pin_12}, /* EN7 */
     {GPIOC, GPIO_Pin_14}, /* EN8 */
-    {GPIOC, GPIO_Pin_15}, /* EN9 */
+    {GPIOC, GPIO_Pin_15}, /* EN9 - channel 0, beacon 10 */
 };
+
+/* A channel's enable line. See the warning above the array. */
+#define CHANNEL_ENABLE(ch) (channel_enable[(NUM_CHANNELS - 1) - (ch)])
 
 /* BAT.CH<n> -> CH446Q X-input mapping, read directly off the schematic (U2):
  *   X6=BAT.CH2  X7=BAT.CH3  X8=BAT.CH4  X9=BAT.CH5  X10=BAT.CH6
@@ -859,7 +873,7 @@ static void Protocol_Cmd_Enable(const char *tag, char *cursor)
         return;
     }
 
-    GPIO_WriteBit(channel_enable[channel].port, channel_enable[channel].pin, state ? Bit_SET : Bit_RESET);
+    GPIO_WriteBit(CHANNEL_ENABLE(channel).port, CHANNEL_ENABLE(channel).pin, state ? Bit_SET : Bit_RESET);
 
     Protocol_Send(tag, "OK", "%u %u", (unsigned)channel, (unsigned)state);
 }
