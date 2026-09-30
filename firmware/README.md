@@ -12,7 +12,18 @@ Sting Charger is a 10-channel battery charger/monitor controller:
   ADC input (`BAT_MON` -> a unity-gain buffer op-amp, U3 -> `PA0`), so the
   MCU can read each channel's voltage one at a time.
 * 33 WS2812-style RGB LEDs on one chain (`LED.DATA`, `PA7`): 3 per battery
-  channel plus 3 for an overall status indicator.
+  channel plus 3 for an overall status indicator - **eleven groups of three, not
+  ten.** The status group is last in the array (`STATUS_LED_BASE` = 30) but
+  appears **first** on the board, so reading the display left to right gives
+  `[STATUS] [CH9=beacon 1] [CH8=beacon 2] ... [CH0=beacon 10]`.
+
+  Worth stating because it is an easy and expensive mistake: the status group
+  shows **solid green whenever a battery pack is connected** (blue for a
+  programmer, off for neither), and it does that from the moment a sheet is
+  plugged in, before any scan. Counting it as the first channel therefore makes
+  every column read one beacon out, and makes an apparently full cell appear at a
+  position that may be empty. It is not a measurement and no threshold or drain
+  setting affects it.
 * A user button (SW1, `PA4`) that triggers a scan of all 10 channels on
   each press - see "Channel scan" below.
 * T1 + a 470R resistor bank: a MOSFET-switched "dummy load" for
