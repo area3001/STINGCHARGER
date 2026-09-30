@@ -498,12 +498,32 @@ static void Bat_Mon_ADC_Init(void)
     ADC_Cmd(ADC1, ENABLE);
 }
 
-/* Blocking single-shot read of the currently mux-selected channel. */
+/* Blocking single-shot read of the currently mux-selected channel.
+ *
+ * The wait is bounded. An 11-cycle sample plus conversion is a few
+ * microseconds, so 1 ms is three orders of magnitude of headroom; if
+ * end-of-conversion has not arrived by then it is not going to. This is on the
+ * hot path - every MEAS, every channel of every scan - so an unbounded spin
+ * here would hang the firmware before USB had anything to say about it, giving
+ * a board that flashes, verifies and then does nothing. That exact failure mode
+ * cost an evening to diagnose elsewhere in this tree (see lib/ch446q/README.md),
+ * and it is not worth risking twice for a loop that cannot usefully block.
+ *
+ * On timeout it returns 0, which surfaces as 0 mV: visibly wrong rather than
+ * invisibly absent. */
 static uint16_t Bat_Mon_Read_Raw(void)
 {
     ADC_SoftwareStartConvCmd(ADC1, ENABLE);
-    while (ADC_GetFlagStatus(ADC1, ADC_FLAG_EOC) == RESET)
-        ;
+
+    for (int waited = 0; ADC_GetFlagStatus(ADC1, ADC_FLAG_EOC) == RESET; waited++)
+    {
+        if (waited > 1000)
+        {
+            return 0;
+        }
+        Delay_Us(1);
+    }
+
     return ADC_GetConversionValue(ADC1);
 }
 
