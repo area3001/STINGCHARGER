@@ -7,7 +7,7 @@
 ; ../src/main.c. MUX.STB (latch) and MUX.RST stay ordinary GPIOs (PA2/PA1)
 ; driven by the main CPU, since PIOC only owns two pins (IO0/IO1).
 ;
-; Wire protocol (unchanged from the bit-banged version): 8 bits, MSB
+; Wire protocol (same as the bit-banged version): 7 address bits, MSB
 ; first - X3 X2 X1 X0 Y2 Y1 Y0 ON - each bit set up on DAT, then a
 ; CS-CK pulse. See ../src/main.c's Mux_Write() for the reference this was
 ; translated from, and README.md for the CH446Q caveats.
@@ -62,7 +62,7 @@ MUX_LOOP:           WAITB WB_DATA_MW_SR_1               ; wait for the main CPU 
                     MOV   MUX_BYTE,A
                     MOVA  SFR_DATA_EXCH                  ; SFR_DATA_EXCH := MUX_BYTE (shift source)
 ;
-                    BP2F  BO_PORT_OUT0,7                 ; bit 7 (X3) first ... bit 0 (ON) last
+                    BP2F  BO_PORT_OUT0,7                 ; ADDR6 (Y2) first ... ADDR0 (X0) at bit 1
                     MOVL  0x01
                     CALL  DELAY_US
                     BS    SFR_PORT_IO,SB_PORT_OUT1
@@ -132,13 +132,10 @@ MUX_LOOP:           WAITB WB_DATA_MW_SR_1               ; wait for the main CPU 
                     MOVL  0x01
                     CALL  DELAY_US
 ;
+; Bit 0 is the SWITCH STATE, not an address bit. Per CH446DS1 it is presented
+; on DAT and latched by the STB pulse the main CPU issues - it must NOT be
+; clocked, or the 8th edge shifts the first address bit off the end.
                     BP2F  BO_PORT_OUT0,0
-                    MOVL  0x01
-                    CALL  DELAY_US
-                    BS    SFR_PORT_IO,SB_PORT_OUT1
-                    MOVL  0x01
-                    CALL  DELAY_US
-                    BC    SFR_PORT_IO,SB_PORT_OUT1
                     MOVL  0x01
                     CALL  DELAY_US
 ;

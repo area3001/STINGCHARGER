@@ -80,30 +80,34 @@ void Ch446q_Reset(void)
 
 void Ch446q_Write(uint8_t x, uint8_t y, uint8_t on)
 {
-    /* Bit order (both backends): X3 X2 X1 X0 Y2 Y1 Y0 ON, MSB first. */
-#if defined(CH446Q_BITBANG)
-    uint8_t bits[8] = {
-        (uint8_t)((x >> 3) & 1),
-        (uint8_t)((x >> 2) & 1),
-        (uint8_t)((x >> 1) & 1),
-        (uint8_t)(x & 1),
-        (uint8_t)((y >> 2) & 1),
-        (uint8_t)((y >> 1) & 1),
-        (uint8_t)(y & 1),
-        (uint8_t)(on ? 1 : 0),
-    };
+    /* CH446DS1 section 5, serial address mode: CS/CK "shall provide 7 rising
+     * edges to get the 7-bit address", clocked ADDR6 first, where ADDR6..ADDR0
+     * are AY2 AY1 AY0 AX3 AX2 AX1 AX0 - Y first, then X. The switch state is
+     * NOT clocked: DAT carries it through the STB pulse and "shall remain
+     * stable until the end of ACT signal (i.e., before the falling edge of
+     * STB)".
+     *
+     * So the wire order is Y2 Y1 Y0 X3 X2 X1 X0 over seven edges, then DAT held
+     * at `on` across the strobe. Packing the address into bits 7..1 and `on`
+     * into bit 0 lets both backends walk the same byte from bit 7 down, taking
+     * a clock on every bit except the last. */
+    uint8_t byte = (uint8_t)(((((y & 0x07) << 4) | (x & 0x0F)) << 1) | (on ? 1 : 0));
 
-    for (int i = 0; i < 8; i++)
+#if defined(CH446Q_BITBANG)
+    for (int i = 7; i >= 1; i--) /* seven address bits, seven clocks */
     {
-        GPIO_WriteBit(MUX_DAT_PORT, MUX_DAT_PIN, bits[i] ? Bit_SET : Bit_RESET);
-        Delay_Us(1);
+        GPIO_WriteBit(MUX_DAT_PORT, MUX_DAT_PIN, ((byte >> i) & 1) ? Bit_SET : Bit_RESET);
+        Delay_Us(1); /* TAS: DAT setup before the rising edge */
         GPIO_WriteBit(MUX_CSCK_PORT, MUX_CSCK_PIN, Bit_SET);
-        Delay_Us(1);
+        Delay_Us(1); /* TCKH */
         GPIO_WriteBit(MUX_CSCK_PORT, MUX_CSCK_PIN, Bit_RESET);
-        Delay_Us(1);
+        Delay_Us(1); /* TCKL */
     }
+
+    /* Switch state: presented on DAT, never clocked. */
+    GPIO_WriteBit(MUX_DAT_PORT, MUX_DAT_PIN, (byte & 1) ? Bit_SET : Bit_RESET);
+    Delay_Us(1); /* TDS */
 #else
-    uint8_t byte = (uint8_t)(((x & 0x0F) << 4) | ((y & 0x07) << 1) | (on ? 1 : 0));
 
     R8_DATA_REG0 = byte;
     R8_CTRL_WR = 0xFF; /* any value: kick off the shift (PIOC's WAITB WB_DATA_MW_SR_1) */
