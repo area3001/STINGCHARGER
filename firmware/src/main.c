@@ -389,6 +389,13 @@ static uint16_t g_cut_mask = 0;
 static uint16_t g_present_mask = 0;
 static uint8_t  g_have_scanned = 0;
 
+/* The last sweep's !PANEL payload, kept so a host that connects afterwards can be
+ * told exactly what the sweep told whoever happened to be listening at the time -
+ * see Protocol_Report_Cached_State(). Stored rather than recomputed so the replay
+ * cannot disagree with the original. */
+static uint8_t  g_panel_first = NUM_CHANNELS;
+static uint16_t g_panel_faults = 0;
+
 /* Whether a channel goes on the charger: selected, and not cut. */
 #define CHANNEL_CHARGES(ch) ((((g_charge_mask & (uint16_t)~g_cut_mask) >> (ch)) & 1u) != 0)
 
@@ -1840,6 +1847,37 @@ static void Protocol_Process_Line(char *line)
  * protocol_line_buf, dispatching each complete "\n"-terminated line. Call
  * every main-loop iteration, same as USB_CDC_Poll(). Lines longer than
  * PROTOCOL_LINE_MAX-1 are dropped and resynced on the next '\n'. */
+/* Tells a host that has just opened the port what the last sweep found, as the
+ * same "!..." lines the sweep itself sends.
+ *
+ * Without this a host sees nothing until the next automatic sweep, up to
+ * AUTO_SCAN_PERIOD_MS later - the startup scan's own events are lost because it
+ * runs about half a second after reset, long before any host has enumerated, and
+ * Run_Channel_Scan() only emits when the port is open. So the board knew the state
+ * of every channel all along and the web app sat showing dashes for a minute.
+ *
+ * These are the cached readings, not a fresh measurement: up to one sweep period
+ * old, and said in the same breath as the banner so a host can treat them as the
+ * starting point and the next sweep as the first update. Measuring on connect
+ * instead would be fresher but would put a hardware operation on the end of every
+ * port open, including the ones a host does merely to work out which port it is
+ * holding. */
+static void Protocol_Report_Cached_State(void)
+{
+    if (!g_have_scanned)
+    {
+        return;
+    }
+
+    for (uint8_t ch = 0; ch < NUM_CHANNELS; ch++)
+    {
+        Protocol_Send_Event("MEAS %u %u", (unsigned)ch, (unsigned)channel_mv[ch]);
+    }
+    Protocol_Send_Event("PANEL %u %03X %03X", (unsigned)g_panel_first, (unsigned)g_panel_faults,
+                        (unsigned)g_cut_mask);
+    Protocol_Send_Event("SCAN_DONE");
+}
+
 static void Protocol_Service(void)
 {
     uint8_t byte;
@@ -1857,6 +1895,7 @@ static void Protocol_Service(void)
     if (USB_CDC_TakeDtrRise(USB_CDC_REPORT_PORT))
     {
         Protocol_Send_Event("READY config %u", (unsigned)NUM_CHANNELS);
+        Protocol_Report_Cached_State();
     }
 
     while (USB_CDC_Read(USB_CDC_REPORT_PORT, &byte, 1) == 1)
