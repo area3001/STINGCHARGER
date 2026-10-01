@@ -314,6 +314,52 @@ different configuration descriptor. Consequences for a host:
   cache rather than re-read. This has not been tested on Windows; see
   `lib/usb_cdc/README.md`.
 
+### `SCAN` - sweep every channel now
+
+No args. Runs the same channel sweep the user button triggers, without waiting for
+the next automatic one (up to a minute away) and without anyone pressing anything.
+
+The sweep runs from the main loop, so this only queues it: the response comes back
+at once and the usual event lines follow, which is what a script should wait on.
+
+- Response: `<tag> OK queued`, then `!MEAS` per channel, `!PANEL`, `!SCAN_DONE`.
+- `<tag> ERR BUSY channel <n> is on the external monitor` if a channel is connected
+  to the monitor header, since a sweep would take the crosspoint away from it
+  mid-measurement.
+
+Queued **quietly**: the channel LEDs keep showing charge status rather than
+switching to the VU meter. A host asking for numbers is not the same as a person at
+the board asking to see them, and the button is still the path that lights the VU
+meter.
+
+### `STATUS` - the state that is otherwise unaskable
+
+No args. Reports what the firmware already knows but previously showed only as LED
+colours, or as a side effect of waiting for the next `!PANEL`:
+
+```
+<tag> OK mask=3FF cut=07F prs=380 mon=-1 drn=1 scn=1 cc=1 pc=1
+```
+
+| field | meaning |
+|---|---|
+| `mask` | charge mask, as `CHARGE` takes it |
+| `cut` | channels the last sweep found cut off the sheet |
+| `prs` | channels the last sweep found a cell in |
+| `mon` | channel on the external monitor header, `-1` for none |
+| `drn` | is the 100k across `P1` fitted? |
+| `scn` | has a sweep run yet? |
+| `cc` | charge flex connected |
+| `pc` | program flex connected |
+
+Masks are in channel numbering, `0` being the first cell used — the same numbering
+`CHARGE` takes and `MEAS` reports.
+
+**`drn` is the field worth having.** Without that resistor the node drain is a no-op
+(see `Mux_Drain()` in `src/main.c`), so a measurement that depends on draining
+quietly measures something else. Until now the only way to know was a blinking
+status LED, which no script can read.
+
 ### `LINESTATE` - what the host does with DTR/RTS
 
 No args. Reports four hex fields - `<cur0> <seen0> <cur1> <seen1>` - the last

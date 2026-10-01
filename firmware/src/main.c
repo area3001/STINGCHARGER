@@ -1750,6 +1750,52 @@ static void Protocol_Cmd_Linestate(const char *tag, char *cursor)
                   (unsigned)USB_CDC_LineStateSeen(1));
 }
 
+/* SCAN: run a channel sweep now, rather than waiting up to AUTO_SCAN_PERIOD_MS for
+ * the next automatic one or needing somebody to press the button.
+ *
+ * The sweep itself runs from the main loop, so this only queues it: the reply comes
+ * back immediately and the usual !MEAS / !PANEL / !SCAN_DONE events follow, which a
+ * script waits on exactly as it would for a button scan. Queued quietly - the
+ * channel LEDs keep showing charge status rather than switching to the VU meter,
+ * because a host asking for numbers is not the same as a person at the board asking
+ * to see them. The button remains the path that lights the VU meter. */
+static void Protocol_Cmd_Scan(const char *tag, char *cursor)
+{
+    (void)cursor;
+
+    if (g_monitor_channel >= 0)
+    {
+        /* A sweep takes the crosspoint away from whatever is on the monitor header,
+         * so refuse rather than quietly breaking a measurement in progress. */
+        Protocol_Send(tag, "ERR", "BUSY channel %d is on the external monitor", g_monitor_channel);
+        return;
+    }
+
+    g_scan_quiet = 1;
+    g_scan_requested = 1;
+    Protocol_Send(tag, "OK", "queued");
+}
+
+/* STATUS: the state a host cannot otherwise ask for.
+ *
+ * Everything here was already known to the firmware and visible only as LED colours
+ * or as a side effect of waiting for the next !PANEL. `drn` is the one that matters
+ * most: without the 100k across P1 the node drain is a no-op (see Mux_Drain()), so a
+ * test that depends on draining needs to be able to ask whether it will happen, and
+ * until now the only answer was a blinking status LED.
+ *
+ * Masks are in channel numbering, 0 being the first cell used - the same numbering
+ * CHARGE takes and MEAS reports. mon is -1 when no channel is on the monitor header. */
+static void Protocol_Cmd_Status(const char *tag, char *cursor)
+{
+    (void)cursor;
+
+    Protocol_Send(tag, "OK", "mask=%03X cut=%03X prs=%03X mon=%d drn=%u scn=%u cc=%u pc=%u",
+                  (unsigned)g_charge_mask, (unsigned)g_cut_mask, (unsigned)g_present_mask,
+                  (int)g_monitor_channel, (unsigned)g_drain_fitted, (unsigned)g_have_scanned,
+                  (unsigned)Chg_Connected(), (unsigned)Prg_Connected());
+}
+
 static void Protocol_Cmd_Ping(const char *tag, char *cursor)
 {
     (void)cursor;
@@ -1803,6 +1849,14 @@ static void Protocol_Dispatch(const char *tag, char *cursor)
     else if (strcmp(cmd, "VDDCAL") == 0)
     {
         Protocol_Cmd_Vddcal(tag, cursor);
+    }
+    else if (strcmp(cmd, "SCAN") == 0)
+    {
+        Protocol_Cmd_Scan(tag, cursor);
+    }
+    else if (strcmp(cmd, "STATUS") == 0)
+    {
+        Protocol_Cmd_Status(tag, cursor);
     }
     else if (strcmp(cmd, "LINESTATE") == 0)
     {
