@@ -340,6 +340,48 @@ different configuration descriptor. Consequences for a host:
   cache rather than re-read. This has not been tested on Windows; see
   `lib/usb_cdc/README.md`.
 
+### `DRAIN [0|1]` - re-probe the drain resistor, with the numbers
+
+No args, or `1`, re-runs the boot-time probe and reports what it saw. `0` forces the
+firmware to believe the resistor is absent.
+
+- Response: `<tag> OK fitted=<0|1> probe=<charged>,<after>`, or
+  `<tag> OK fitted=0 forced` for `DRAIN 0`.
+- `<tag> ERR BUSY channel <n> is on the external monitor` while a channel is monitored.
+- `<tag> ERR ARG expected 0, 1 or nothing` otherwise.
+
+The probe otherwise runs **once, at boot**: solder the 100k on and the board goes on
+believing it is absent until somebody resets it.
+
+Reporting the raw counts matters as much as re-running. The verdict is
+`charged > DRAIN_PROBE_MIN_COUNTS && after < charged / 4`, so a connection that only just
+passes — or only just fails — is indistinguishable from a solid one through `STATUS`'s
+single `drn` bit. `probe=4010,180` is a healthy drain; `probe=4010,950` passes and is
+about to stop.
+
+`DRAIN 0` is for testing the no-drain paths without desoldering anything: `Mux_Drain()`
+becomes a no-op and the sweep stops trusting its level test, which is how a unit that
+never had the resistor behaves. A reset, or a plain `DRAIN`, undoes it.
+
+The probe clears the crosspoint, so charging is restored when it finishes.
+
+### `RAIL` - the rail pass presence detection is computed from
+
+No args.
+
+- Response: `<tag> OK rail=<counts> pulled=<mask> thr=<counts>`
+- then one event per channel: `!RAIL <ch> <counts> <margin> beacon=<n>`
+
+`rail` is the bare charge rail in ADC counts, `pulled` the channels sitting at least
+`thr` counts below it, and `margin` each channel's own distance below the rail.
+
+**That margin is the number presence detection thresholds, and it is available nowhere
+else.** `MEAS` measures a cell with its channel taken *off* the rail, which is a different
+quantity. A channel a few counts either side of `thr` is a presence verdict about to flip,
+and through `!PANEL` or `STATUS`'s `prs` it looks exactly like a solid one.
+
+Disturbs the crosspoint, so charging is restored when it finishes.
+
 ### `SCAN` - sweep every channel now
 
 No args. Runs the same channel sweep the user button triggers, without waiting for

@@ -1328,7 +1328,10 @@ static void Mux_Drain(uint8_t x)
 /* Is the 100k fitted across P1? Charge BAT_MON from the rail through
  * MUX_X_JUMPER, let go of the rail, join BAT_MON to Y7 and see whether it
  * collapses. Clears the whole array, so call it before charging is set up. */
-static uint8_t Drain_Probe(void)
+/* `charged` and `after`, when not NULL, receive the two raw counts the verdict is made
+ * from. The verdict alone cannot distinguish a healthy drain from a marginal one, and a
+ * marginal one is the case worth seeing - see Protocol_Cmd_Drain(). */
+static uint8_t Drain_Probe(uint16_t *charged_out, uint16_t *after_out)
 {
     Ch446q_Reset();
     Delay_Ms(MUX_SETTLE_MS);
@@ -1346,6 +1349,15 @@ static uint8_t Drain_Probe(void)
 
     Ch446q_Reset();
     PRINT("DRAIN probe: %u -> %u counts\r\n", (unsigned)charged, (unsigned)after);
+
+    if (charged_out != NULL)
+    {
+        *charged_out = charged;
+    }
+    if (after_out != NULL)
+    {
+        *after_out = after;
+    }
 
     return (charged > DRAIN_PROBE_MIN_COUNTS && after < charged / 4) ? 1 : 0;
 }
@@ -1821,6 +1833,102 @@ static void Protocol_Cmd_Status(const char *tag, char *cursor)
                   (unsigned)Chg_Connected(), (unsigned)Prg_Connected());
 }
 
+/* Both live with the scan machinery further down, and both of the commands below need
+ * them: a probe or a rail pass leaves the crosspoint cleared, so charging has to be put
+ * back afterwards. */
+static void Mux_Connect_Charger(void);
+static uint16_t Rail_Pass(uint16_t node[NUM_CHANNELS]);
+
+/* DRAIN [0]: re-run the drain probe and report the raw counts, or with "0" force the
+ * firmware to believe the resistor is absent.
+ *
+ * The probe otherwise runs once at boot, so solder the 100k on and the board goes on
+ * believing it is not there until someone resets it. Reporting the two counts matters as
+ * much as re-running: the verdict is `charged > DRAIN_PROBE_MIN_COUNTS && after <
+ * charged / 4`, and a connection that only just passes - or only just fails - looks
+ * identical to a solid one through STATUS's single drn bit.
+ *
+ * "DRAIN 0" exists to test the no-drain paths without desoldering anything: Mux_Drain()
+ * becomes a no-op and the scan stops trusting the level test, which is how the board
+ * behaves on a unit that never had the resistor. A reset or a plain DRAIN undoes it.
+ *
+ * The probe clears the whole crosspoint, so charging is restored afterwards. */
+static void Protocol_Cmd_Drain(const char *tag, char *cursor)
+{
+    char *arg = Protocol_Next_Token(&cursor);
+    uint16_t charged = 0, after = 0;
+
+    if (g_monitor_channel >= 0)
+    {
+        Protocol_Send(tag, "ERR", "BUSY channel %d is on the external monitor", g_monitor_channel);
+        return;
+    }
+
+    if (arg != NULL && strcmp(arg, "0") == 0)
+    {
+        g_drain_fitted = 0;
+        Protocol_Send(tag, "OK", "fitted=0 forced");
+        return;
+    }
+    if (arg != NULL && strcmp(arg, "1") != 0)
+    {
+        Protocol_Send(tag, "ERR", "ARG expected 0, 1 or nothing");
+        return;
+    }
+
+    g_drain_fitted = Drain_Probe(&charged, &after);
+    Mux_Connect_Charger();
+
+    Protocol_Send(tag, "OK", "fitted=%u probe=%u,%u", (unsigned)g_drain_fitted,
+                  (unsigned)charged, (unsigned)after);
+}
+
+/* RAIL: the rail pass that presence detection is computed from.
+ *
+ * Reports the bare rail in ADC counts, the channels that pulled it down by at least
+ * PRESENT_PULLDOWN_COUNTS, and that threshold, then one !RAIL event per channel with its
+ * own reading and its margin below the rail. That per-channel margin is the number
+ * presence detection actually thresholds, and it is available nowhere else: MEAS measures
+ * a cell off the rail, which is a different quantity. A channel sitting a few counts
+ * either side of the threshold is a presence result about to flip, and until now that
+ * looked exactly like a solid one.
+ *
+ * Disturbs the crosspoint, so charging is restored afterwards. */
+static void Protocol_Cmd_Rail(const char *tag, char *cursor)
+{
+    uint16_t node[NUM_CHANNELS];
+    uint16_t rail0;
+    uint16_t pulled = 0;
+
+    (void)cursor;
+
+    if (g_monitor_channel >= 0)
+    {
+        Protocol_Send(tag, "ERR", "BUSY channel %d is on the external monitor", g_monitor_channel);
+        return;
+    }
+
+    rail0 = Rail_Pass(node);
+    Mux_Connect_Charger();
+
+    for (uint8_t ch = 0; ch < NUM_CHANNELS; ch++)
+    {
+        if (node[ch] + PRESENT_PULLDOWN_COUNTS < rail0)
+        {
+            pulled |= (uint16_t)(1u << ch);
+        }
+    }
+
+    Protocol_Send(tag, "OK", "rail=%u pulled=%03X thr=%u", (unsigned)rail0, (unsigned)pulled,
+                  (unsigned)PRESENT_PULLDOWN_COUNTS);
+
+    for (uint8_t ch = 0; ch < NUM_CHANNELS; ch++)
+    {
+        Protocol_Send_Event("RAIL %u %u %d beacon=%u", (unsigned)ch, (unsigned)node[ch],
+                            (int)rail0 - (int)node[ch], (unsigned)CHANNEL_BEACON(ch));
+    }
+}
+
 static void Protocol_Cmd_Ping(const char *tag, char *cursor)
 {
     (void)cursor;
@@ -1874,6 +1982,14 @@ static void Protocol_Dispatch(const char *tag, char *cursor)
     else if (strcmp(cmd, "VDDCAL") == 0)
     {
         Protocol_Cmd_Vddcal(tag, cursor);
+    }
+    else if (strcmp(cmd, "DRAIN") == 0)
+    {
+        Protocol_Cmd_Drain(tag, cursor);
+    }
+    else if (strcmp(cmd, "RAIL") == 0)
+    {
+        Protocol_Cmd_Rail(tag, cursor);
     }
     else if (strcmp(cmd, "SCAN") == 0)
     {
@@ -2340,7 +2456,7 @@ int main(void)
     Button_EXTI_Init();
     Ch446q_Init();         /* claims PA1/PA2 (RST/STB) and PC18/PC19 (DAT/CS-CK), see ch446q.h for which backend */
     Bat_Mon_ADC_Init();             /* before the probe, which reads it */
-    g_drain_fitted = Drain_Probe(); /* before charging: it clears the array */
+    g_drain_fitted = Drain_Probe(NULL, NULL); /* before charging: it clears the array */
     Mux_Connect_Charger();          /* charge every connected cell by default until the first scan */
     USB_CDC_Init();
 
