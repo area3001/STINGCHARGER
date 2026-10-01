@@ -184,6 +184,41 @@ reconnects it to the charger if it's configured to charge (see
 < 4 OK 5 1
 ```
 
+### `VREF` - read the internal reference
+
+    >1 VREF
+    1 OK counts=1823 present=1 cal_uv=0 vdd=2704
+
+The ADC's reference is VDD, which is the +2V7 rail itself, so an ordinary reading
+cannot see that rail move - when it sags, a cell reads high by exactly the amount
+the reference dropped. VREFINT is a fixed bandgap measured against the same
+moving reference, so it can.
+
+`counts` is the raw reading. `present=0` means this part has no working channel 15
+- the datasheet says some lots do not - and is detected rather than assumed.
+`vdd` is VDD in mV, or **0 when it cannot be derived**, which is the case until
+`VDDCAL` has run.
+
+**This is reported, never applied**: `mv` from `MEAS` keeps its fixed-2700
+meaning. The bandgap's part-to-part spread is +/-3.3%, larger than the rail sag it
+would correct, so folding an uncalibrated reference into every reading would make
+them worse. The ratio needs no calibration though: two `counts` readings give the
+rail's movement between them directly, so sag can be measured without a meter even
+when VDD cannot be stated in volts.
+
+### `VDDCAL <mv>` - calibrate the reference against a meter
+
+    >2 VDDCAL 2704
+    2 OK counts=1823 cal_uv=1203450 vdd=2704
+
+Tells the firmware what a meter reads on the rail right now, and back-calculates
+this part's bandgap from the current VREFINT reading. `<mv>` must be 2400-3000.
+
+Calibrate at one rail voltage and **verify at a second**: a single point cannot
+distinguish a good calibration from a lucky one. The value lives in RAM only and
+does not survive a reset, deliberately - a stale calibration silently applied to a
+different board would be worse than none.
+
 ### `PING` - connectivity check
 
 No args. Lets a host (e.g. the web app on connect) confirm it's actually

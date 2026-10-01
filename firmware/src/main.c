@@ -809,6 +809,73 @@ static void Update_Status_Leds(uint8_t chg_connected)
     }
 }
 
+
+/* -----------------------------------------------------------------------
+ * Internal reference (VREFINT, ADC channel 15)
+ *
+ * The ADC's reference is VDD, which is the +2V7 rail itself, so BAT_MON cannot
+ * see that rail move: when the rail sags a cell reads HIGH by exactly the amount
+ * the reference dropped, and nothing in the conversion can tell. VREFINT can see
+ * it, being a fixed bandgap measured against that same moving reference:
+ * counts = V_bandgap / VDD * 4095, so VDD = V_bandgap * 4095 / counts.
+ *
+ * REPORTED, NEVER APPLIED. mV keeps its fixed-2700 meaning. The datasheet gives
+ * V_bandgap as 1.16/1.20/1.24 V - a +/-3.3% part-to-part spread, larger than the
+ * rail sag it would correct - so deriving mV from an uncalibrated bandgap would
+ * make every reading worse. VDD is only derived once VDDCAL has calibrated this
+ * particular part against a meter.
+ *
+ * Note the ratio needs no calibration: counts1/counts2 gives VDD2/VDD1 directly,
+ * so rail MOVEMENT can be measured without a meter even when VDD cannot be
+ * stated in volts.
+ *
+ * The datasheet also says channel 15 does not work on some lots, so availability
+ * is detected rather than assumed: across VDD 2.6-2.8 V and the whole bandgap
+ * spread a working reference reads 1696-1953 counts, well inside the window
+ * below. Anything outside it means absent.
+ * -----------------------------------------------------------------------
+ */
+#define VREF_CHANNEL    ADC_Channel_Vrefint
+#define VREF_SAMPLES    (16)
+#define VREF_MIN_COUNTS (1600)
+#define VREF_MAX_COUNTS (2100)
+#define VDDCAL_MIN_MV   (2400)
+#define VDDCAL_MAX_MV   (3000)
+
+/* V_bandgap in uV for this part, set by VDDCAL. 0 = not calibrated. RAM only and
+ * deliberately so: a stale calibration silently applied to a different board
+ * would be worse than none. */
+static uint32_t vref_cal_uv = 0;
+
+/* Reads VREFINT and puts BAT_MON back. The first conversion after each channel
+ * switch is discarded, being taken while the input is still settling. */
+static uint16_t Vref_Read_Raw(void)
+{
+    uint16_t counts;
+
+    ADC_RegularChannelConfig(ADC1, VREF_CHANNEL, 1, ADC_SampleTime_11Cycles);
+    (void)Bat_Mon_Read_Raw();
+    counts = Bat_Mon_Read_Counts_Averaged(VREF_SAMPLES);
+    ADC_RegularChannelConfig(ADC1, BAT_MON_CHANNEL, 1, ADC_SampleTime_11Cycles);
+    (void)Bat_Mon_Read_Raw();
+    return counts;
+}
+
+static uint8_t Vref_Present(uint16_t counts)
+{
+    return counts >= VREF_MIN_COUNTS && counts <= VREF_MAX_COUNTS;
+}
+
+/* VDD in mV derived from a VREFINT reading; 0 if uncalibrated or absent. */
+static uint16_t Vdd_mV(uint16_t counts)
+{
+    if (!vref_cal_uv || !Vref_Present(counts))
+    {
+        return 0;
+    }
+    return (uint16_t)((vref_cal_uv * 4095u / counts + 500u) / 1000u);
+}
+
 /* -----------------------------------------------------------------------
  * Digital I/O: button, dummy load, connector presence, channel enables
  * -----------------------------------------------------------------------
@@ -1216,6 +1283,45 @@ static void Protocol_Cmd_Meas(const char *tag, char *cursor)
     Protocol_Send(tag, "OK", "%u %u %u", (unsigned)channel, (unsigned)mv, (unsigned)counts);
 }
 
+static void Protocol_Cmd_Vref(const char *tag, char *cursor)
+{
+    (void)cursor;
+    uint16_t counts = Vref_Read_Raw();
+
+    Protocol_Send(tag, "OK", "counts=%u present=%u cal_uv=%lu vdd=%u", (unsigned)counts,
+                  (unsigned)Vref_Present(counts), (unsigned long)vref_cal_uv,
+                  (unsigned)Vdd_mV(counts));
+}
+
+/* VDDCAL <mv>: tell the firmware what a meter says VDD is right now. It
+ * back-calculates this part's bandgap from the current VREFINT reading, after
+ * which VREF can report VDD. Calibrate at one rail voltage and verify at a
+ * second - one point cannot tell a good calibration from a lucky one. */
+static void Protocol_Cmd_Vddcal(const char *tag, char *cursor)
+{
+    unsigned long mv;
+
+    if (!Protocol_Parse_Uint(Protocol_Next_Token(&cursor), 10, VDDCAL_MAX_MV, &mv) ||
+        mv < VDDCAL_MIN_MV)
+    {
+        Protocol_Send(tag, "ERR", "ARG expected a measured VDD in mV, %u-%u",
+                      (unsigned)VDDCAL_MIN_MV, (unsigned)VDDCAL_MAX_MV);
+        return;
+    }
+
+    uint16_t counts = Vref_Read_Raw();
+    if (!Vref_Present(counts))
+    {
+        Protocol_Send(tag, "ERR", "VREF no internal reference on this part (counts=%u)",
+                      (unsigned)counts);
+        return;
+    }
+
+    vref_cal_uv = (uint32_t)((mv * 1000u * counts) / 4095u);
+    Protocol_Send(tag, "OK", "counts=%u cal_uv=%lu vdd=%u", (unsigned)counts,
+                  (unsigned long)vref_cal_uv, (unsigned)Vdd_mV(counts));
+}
+
 static void Protocol_Cmd_Enable(const char *tag, char *cursor)
 {
     unsigned long channel, state;
@@ -1344,6 +1450,14 @@ static void Protocol_Dispatch(const char *tag, char *cursor)
     else if (strcmp(cmd, "MONITOR") == 0)
     {
         Protocol_Cmd_Monitor(tag, cursor);
+    }
+    else if (strcmp(cmd, "VREF") == 0)
+    {
+        Protocol_Cmd_Vref(tag, cursor);
+    }
+    else if (strcmp(cmd, "VDDCAL") == 0)
+    {
+        Protocol_Cmd_Vddcal(tag, cursor);
     }
     else if (strcmp(cmd, "PING") == 0)
     {
