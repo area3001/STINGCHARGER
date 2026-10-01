@@ -184,6 +184,32 @@ reconnects it to the charger if it's configured to charge (see
 < 4 OK 5 1
 ```
 
+### `BOOTLOADER` - reflash without touching the board
+
+    >1 BOOTLOADER
+    1 OK ISP in ~1s, upload now
+
+Arms the boot-section switch and resets into WCH's USB ISP bootloader. The CDC
+port disappears and the board reappears as `1a86:55e0`, ready for
+`pio run -t upload`. No SW2/SW3 sequence.
+
+**Start the upload immediately.** The bootloader waits only a few seconds before
+falling through to the user program, so this has to be one motion - arm and flash
+together, not two steps with a human in between. A script that sends the command,
+polls for the ISP device and then uploads works reliably; a person typing the
+upload afterwards generally does not.
+
+Every LED goes dim purple first. Nothing refreshes a WS2812 once the application
+stops, so the display freezes for the whole ISP session - without this the board
+looks like it is running normally while it is sitting in the bootloader.
+
+Charging stops and the crosspoints clear before the reset. The bootloader clears
+the mode bit and re-locks the boot area after a flash, so there is no way to get
+stuck in ISP.
+
+**Still not a recovery path:** it needs the firmware running and USB enumerating.
+A build that hangs before enumeration can only be reached with the buttons.
+
 ### `BOOTSTAT` / `BOOTARM <0|1>` / `RESET` - the boot-section switch
 
     >1 BOOTSTAT
@@ -194,10 +220,8 @@ instead of the user program, which would remove the SW2/SW3 button sequence from
 a reflash. `FLASH->STATR` bit 14 is the switch, armed behind a key sequence and
 acted on by the next reset.
 
-**It does not work yet.** Arming it and resetting brings the board back in the
-user program every time. The reset itself is fine - the board does reboot - but
-the switch is not honoured. These three commands exist to find out why rather
-than to guess:
+`BOOTLOADER` above does this for you. These three are what established that it
+works, and remain useful for inspecting the state:
 
 | | |
 |---|---|

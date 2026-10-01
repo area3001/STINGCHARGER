@@ -1430,6 +1430,45 @@ static void Protocol_Cmd_Reset(const char *tag, char *cursor)
     NVIC_SystemReset();
 }
 
+/* BOOTLOADER: arm the boot-section switch and reset into WCH's ISP bootloader,
+ * so a reflash needs no SW2/SW3 sequence.
+ *
+ * THE HOST MUST START THE UPLOAD IMMEDIATELY. The bootloader waits only a few
+ * seconds and then falls through to the user program - which is what made this
+ * look broken at first: the switch worked, the upload simply arrived too late.
+ * Arm and flash in one motion rather than as two steps a human sits between.
+ *
+ * The LEDs are set to an unmistakable pattern first. Nothing refreshes a WS2812
+ * once the application stops, so whatever was last written stays lit through the
+ * whole ISP session: without this the board looks like it is running normally
+ * while it is actually sitting in the bootloader.
+ *
+ * Self-cleaning: the bootloader clears the mode bit and re-locks the boot area
+ * after a flash, so there is no way to get stuck here. */
+static void Protocol_Cmd_Bootloader(const char *tag, char *cursor)
+{
+    (void)cursor;
+
+    g_charge_mask = 0;
+    Ch446q_Reset();
+    Dummy_Load_Update();
+
+    /* Dim purple across every group: not a colour any normal state uses. */
+    for (int i = 0; i < LEDS_NUM; i++)
+    {
+        leds[i] = (ws2812b_color_t){.g = 0x00, .r = 0x10, .b = 0x18};
+    }
+    w2812_sync();
+
+    Protocol_Send(tag, "OK", "ISP in ~1s, upload now");
+    USB_CDC_Poll();
+    Delay_Ms(50);
+
+    SystemReset_StartMode(Start_Mode_BOOT);
+    Delay_Ms(10); /* let the flash write settle before pulling the core down */
+    NVIC_SystemReset();
+}
+
 static void Protocol_Cmd_Enable(const char *tag, char *cursor)
 {
     unsigned long channel, state;
@@ -1558,6 +1597,10 @@ static void Protocol_Dispatch(const char *tag, char *cursor)
     else if (strcmp(cmd, "MONITOR") == 0)
     {
         Protocol_Cmd_Monitor(tag, cursor);
+    }
+    else if (strcmp(cmd, "BOOTLOADER") == 0)
+    {
+        Protocol_Cmd_Bootloader(tag, cursor);
     }
     else if (strcmp(cmd, "BOOTSTAT") == 0)
     {

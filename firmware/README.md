@@ -342,8 +342,10 @@ pio run
 
 ## Flashing
 
-Entering ISP from software does not work yet - see `BOOTSTAT`/`BOOTARM` in
-`PROTOCOL.md` - so the button sequence below is still the way in.
+`BOOTLOADER` over USB (see `PROTOCOL.md`) resets a running board straight into
+ISP, so the button sequence below is only needed when the firmware is not running
+or does not enumerate. The upload must follow immediately - the bootloader times
+out in a few seconds.
 
 The easiest way to flash Sting Charger is using the USB-C port and a tool like
 [wchisp](https://github.com/ch32-rs/wchisp). First, disconnect the USB cable. While holding
