@@ -1101,6 +1101,17 @@ static void Protocol_Send(const char *tag, const char *status, const char *fmt, 
         line[len++] = '\n';
         USB_CDC_Write(USB_CDC_REPORT_PORT, (uint8_t *)line, (uint16_t)len);
     }
+    else
+    {
+        /* A reply that does not fit used to be dropped in silence, which looks
+         * from the host exactly like a command that was recognised and then did
+         * nothing - a command answering normally in testing and vanishing once
+         * its output grew. Say so instead; the tag still lets the host match it
+         * to the request. */
+        static const char over[] = " ERR LEN reply too long\r\n";
+        USB_CDC_Write(USB_CDC_REPORT_PORT, (uint8_t *)tag, (uint16_t)strlen(tag));
+        USB_CDC_Write(USB_CDC_REPORT_PORT, (uint8_t *)over, (uint16_t)(sizeof(over) - 1));
+    }
 }
 
 /* Writes "!<fmt...>\r\n" - an unsolicited event line, not a response to any
@@ -1355,7 +1366,9 @@ static void Protocol_Cmd_Vddcal(const char *tag, char *cursor)
 /* Decoded so a reply can be read without the datasheet to hand. */
 static void Boot_Report(const char *tag, const char *what, uint32_t statr)
 {
-    Protocol_Send(tag, "OK", "%s statr=%08lX boot_mode=%u boot_lock=%u boot_ava=%u boot_status=%u",
+    /* Short field names on purpose: PROTOCOL_LINE_MAX is 64 and an over-long
+     * reply is dropped rather than truncated. */
+    Protocol_Send(tag, "OK", "%s statr=%08lX mode=%u lock=%u ava=%u st=%u",
                   what, (unsigned long)statr,
                   (unsigned)((statr & FLASH_STATR_BOOT_MODE) ? 1 : 0),
                   (unsigned)((statr & FLASH_STATR_BOOT_LOCK) ? 1 : 0),
