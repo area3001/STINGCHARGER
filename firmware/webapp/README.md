@@ -16,10 +16,21 @@ Firefox or Safari) and a secure context. Either:
   and open `http://localhost:8000`, if your browser refuses the `file://`
   origin.
 
-Click **Connect**, pick the Sting Charger's `config` port (the one
-carrying the host protocol, `USB_CDC_REPORT_PORT` - **not** `prog`, the
-UART-bridge port) from the browser's port picker, at 115200 baud (set
-automatically).
+Click **Connect** and pick the Sting Charger from the browser's port picker, at
+115200 baud (set automatically).
+
+**The picker is only the permission grant.** Once this page has been granted a
+port, `getPorts()` hands it back with no dialog and no user gesture, so later
+clicks on **Connect** find the device by themselves - and they find the *right*
+one even with the program port on, because a port is identified by listening for
+the device's `!READY` banner rather than by what the browser can say about it.
+Whether the grant survives a browser restart depends on the origin: an `http://`
+origin keeps it, and a `file://` one is not guaranteed to, so if the picker keeps
+coming back after you quit the browser, serve the folder locally as above. Current firmware exposes only one port - the
+`config` port carrying the host protocol (`USB_CDC_REPORT_PORT`) - so there is
+nothing to get wrong. If the board has been sent `PROG ON` (see `PROTOCOL.md`),
+a second port named `prog` appears alongside it; that one is the raw UART bridge
+to the program connector and does **not** speak this protocol.
 
 ## What it does
 
@@ -28,6 +39,26 @@ automatically).
   its voltage (via `MEAS`, colored the same red/empty - yellow/charging -
   green/full as the board's LEDs), an enable toggle (`ENABLE`), and a
   connect/disconnect button for the external-monitor header (`MONITOR`).
+- **Program port** toggle in the connection bar, showing whether the device's
+  UART pass-through port is on and switching it (`PROG`). Because adding or
+  removing a USB port means re-enumerating, **this drops the app's own
+  connection every time** - the button says so. The app waits for the device to
+  come back and reopens the port by itself, needing no new permission since the
+  browser already granted it.
+  Which port to reopen is not obvious: Web Serial's `getInfo()` reports only the
+  USB vendor and product IDs, which both of a composite device's CDC functions
+  share, so there is nothing to choose between them up front. The app does not
+  guess and does not probe - probing would mean writing into the program port,
+  which bridges the UART bus shared by all ten tags, and those bytes would reach
+  every beacon. Instead it **listens**: the device sends `!READY config 10` about
+  55 ms after a host opens its protocol port (see `PROTOCOL.md`), and the program
+  port, being a transparent bridge, says nothing. So each candidate is opened in
+  turn and identified in silence.
+  If that fails it asks you to press **Connect** - which itself tries the same
+  silent identification before falling back to the browser's picker - and a
+  manual pick is checked the same way, with a `PING` as a fallback for a browser
+  that doesn't raise DTR on open. Pick the program port by mistake and you are
+  told so, rather than being left looking at what seems like a dead board.
 - **Measure/monitor/charge exclusivity** (see `PROTOCOL.md`): only one
   channel at a time can be measured or connected to the external monitor,
   and a channel can't be charging while it's being measured or monitored -

@@ -149,6 +149,9 @@
   .log-err   { color: var(--err); }
 
   .ping-result { font-size: 12px; color: var(--muted); margin-left: 4px; }
+  .conn-sep { width: 1px; align-self: stretch; background: var(--border); margin: 0 2px; }
+  .prog-state { font-size: 12px; color: var(--muted); }
+  .prog-state.on { color: var(--warn); }
   .unsupported {
     border: 1px solid var(--err); border-radius: 8px; padding: 12px; margin-bottom: 16px;
     background: color-mix(in srgb, var(--err) 12%, var(--panel));
@@ -173,6 +176,9 @@
   <button id="btn-disconnect" disabled>Disconnect</button>
   <button id="btn-ping" disabled>Ping</button>
   <span id="ping-result" class="ping-result"></span>
+  <span class="conn-sep"></span>
+  <span id="prog-state" class="prog-state">Program port: ?</span>
+  <button id="btn-prog" disabled>Turn on</button>
 </div>
 
 <div class="layout">
@@ -257,13 +263,25 @@ class StingCharger extends EventTarget {
     this.writer = null;
     this.tagCounter = 0;
     this.pending = new Map();
+    /* Set around a PROG switch, which takes this very port down on purpose -
+     * see reconnectAfterProg() in the UI section. */
+    this.expectReenumeration = false;
   }
 
   get connected() { return this.port !== null; }
 
-  async connect() {
-    const port = await navigator.serial.requestPort();
+  /* `port` lets a caller reopen a port it already has permission for (see
+   * reconnectAfterProg()); without one the browser shows its port picker. */
+  async connect(port = null) {
+    port = port || (await navigator.serial.requestPort());
     await port.open({ baudRate: 115200 });
+    /* Kept after disconnect() clears this.port, so a reconnect can try the
+     * same port object again - see reconnectAfterProg(). */
+    this.lastPort = port;
+    /* Cleared per connection: the device's "!READY" banner can arrive before a
+     * caller has had a chance to attach a listener (measured at ~55 ms after
+     * open), so it is latched here rather than only dispatched. */
+    this.sawReady = false;
 
     const textDecoder = new TextDecoderStream();
     port.readable.pipeTo(textDecoder.writable).catch(() => {});
@@ -309,7 +327,11 @@ class StingCharger extends EventTarget {
         this._handleLine(value);
       }
     } catch (e) {
-      this.dispatchEvent(new CustomEvent('log', { detail: { kind: 'err', text: 'Read error: ' + e.message } }));
+      /* A PROG switch takes the port away by design - that read error is the
+       * expected outcome, not a fault, so don't cry wolf about it. */
+      if (!this.expectReenumeration) {
+        this.dispatchEvent(new CustomEvent('log', { detail: { kind: 'err', text: 'Read error: ' + e.message } }));
+      }
     } finally {
       if (this.port) {
         this.dispatchEvent(new Event('disconnected'));
@@ -349,6 +371,9 @@ class StingCharger extends EventTarget {
       const faults = parseInt(rest[1], 16);
       const cut = rest[2] === undefined ? 0 : parseInt(rest[2], 16);
       this.dispatchEvent(new CustomEvent('panel', { detail: { first, faults, cut } }));
+    } else if (type === 'READY') {
+      this.sawReady = true;
+      this.dispatchEvent(new Event('ready'));
     } else if (type === 'SCAN_DONE') {
       this.dispatchEvent(new Event('scandone'));
     }
@@ -382,6 +407,8 @@ class StingCharger extends EventTarget {
   setEnable(channel, on) { return this.send('ENABLE', [channel, on ? 1 : 0]); }
   setCharge(mask, on) { return this.send('CHARGE', [mask.toString(16).toUpperCase().padStart(3, '0'), on ? 1 : 0]); }
   setMonitor(channel, on) { return this.send('MONITOR', [channel, on ? 1 : 0]); }
+  getProg() { return this.send('PROG'); }
+  setProg(on) { return this.send('PROG', [on ? 'ON' : 'OFF']); }
 }
 
 /* ---------------------------------------------------------------------
@@ -412,6 +439,8 @@ const pingResult = el('ping-result');
 const btnMeasureAll = el('btn-measure-all');
 const btnChargeStart = el('btn-charge-start');
 const btnChargeStop = el('btn-charge-stop');
+const progState = el('prog-state');
+const btnProg = el('btn-prog');
 const logEl = el('log');
 const rowsEl = el('channel-rows');
 
@@ -430,7 +459,15 @@ function logLine(kind, text) {
 }
 
 device.addEventListener('log', (e) => logLine(e.detail.kind, e.detail.text));
-device.addEventListener('disconnected', () => setConnected(false));
+device.addEventListener('disconnected', () => {
+  setConnected(false);
+  if (device.expectReenumeration) {
+    /* A PROG switch pulled the port, which reconnectAfterProg() is already
+     * dealing with - don't present it as "Disconnected" mid-flight. */
+    connDot.className = 'dot connecting';
+    connLabel.textContent = 'USB reconnecting…';
+  }
+});
 device.addEventListener('measurement', (e) => setVoltage(e.detail.channel, e.detail.mv));
 device.addEventListener('panel', (e) => {
   cutMask = e.detail.cut;
@@ -669,6 +706,191 @@ btnPing.addEventListener('click', async () => {
 
 el('btn-clear-log').addEventListener('click', () => { logEl.innerHTML = ''; });
 
+/* ---------------------------------------------------------------------
+ * Program (UART pass-through) port
+ *
+ * PROG ON/OFF changes how many USB-CDC functions the device exposes, and a
+ * USB device can only change that by leaving the bus and enumerating again -
+ * so the port this app is talking over goes away and comes back every time
+ * (see PROTOCOL.md's PROG command). The device sends its reply 250 ms ahead of
+ * the detach, so the confirmation is real and then the connection dies.
+ * ------------------------------------------------------------------- */
+
+/* DEF_USB_VID / DEF_USB_PID in lib/usb_cdc/usb_cdc_desc.h. */
+const DEVICE_USB_VENDOR_ID = 0x16c0;
+const DEVICE_USB_PRODUCT_ID = 0x27dd;
+
+let progOn = null; /* null until a PROG response says */
+
+/* The "ON, USB reconnecting" reply's first field carries a trailing comma. */
+const progFieldIsOn = (fields) => String(fields[0] ?? '').replace(/,$/, '') === 'ON';
+
+function renderProg() {
+  const known = progOn !== null;
+  progState.textContent = 'Program port: ' + (known ? (progOn ? 'on' : 'off') : '?');
+  progState.classList.toggle('on', progOn === true);
+  btnProg.textContent = (progOn ? 'Turn off' : 'Turn on') + ' (USB reconnects)';
+  btnProg.disabled = !device.connected || !known;
+}
+
+async function refreshProg() {
+  try {
+    progOn = progFieldIsOn(await device.getProg());
+  } catch (err) {
+    progOn = null;
+    logLine('err', 'Could not read the program-port state: ' + err.message);
+  }
+  renderProg();
+}
+
+/* Reopens the device after a PROG switch without sending the user back to the
+ * browser's port picker for a change they just asked for.
+ *
+ * Two things make this less simple than reopening a port. Chrome's own
+ * re-detection lags the operating system's by an unknown margin (the device
+ * itself is measured back on the bus about a second after the switch), so this
+ * retries rather than waiting a fixed time. And with the program port on, the
+ * device presents two CDC functions, either of which may turn up in
+ * getPorts() - so unless exactly one candidate matches the device's USB IDs,
+ * this gives up and asks rather than guessing. Probing the wrong one is not a
+ * harmless mistake: the program port is a transparent bridge to the UART bus
+ * shared by all ten tags, so a stray PING would be delivered to ten beacons.
+ *
+ * Returns true if the device is connected again. */
+/* How long to wait for the device's "!READY" banner before deciding a port is
+ * not the protocol port. It arrives about 55 ms after the port is opened. */
+const BANNER_WAIT_MS = 800;
+
+async function waitForBanner(ms = BANNER_WAIT_MS) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (device.sawReady) return true;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  return false;
+}
+
+/* Opens a port and decides whether it is the protocol one by LISTENING, never
+ * by writing to it. The device announces "!READY config ..." as soon as a host
+ * opens its protocol port - it sees DTR rise, which Chrome asserts on open()
+ * (measured; see LINESTATE in PROTOCOL.md) - and the program port, being a
+ * transparent UART bridge, says no such thing. So the two can be told apart
+ * without a single byte reaching the UART bus the program port shares with all
+ * ten tags. Hangs up again if it is the wrong one. */
+async function tryPort(port) {
+  try {
+    await device.connect(port);
+    if (await waitForBanner()) return true;
+  } catch {
+    /* fall through to the hang-up below */
+  }
+  await device.disconnect().catch(() => {});
+  return false;
+}
+
+/* Ports the browser has already granted this page, narrowed to this device. */
+async function knownDevicePorts() {
+  try {
+    const ports = await navigator.serial.getPorts();
+    const matching = ports.filter((port) => {
+      const info = port.getInfo();
+      return info.usbVendorId === DEVICE_USB_VENDOR_ID && info.usbProductId === DEVICE_USB_PRODUCT_ID;
+    });
+    /* Reported unfiltered as well, because "the browser granted nothing" and
+     * "the browser granted something this filter rejected" look identical from
+     * the outside and have nothing in common as problems. */
+    if (ports.length !== matching.length) {
+      logLine(
+        'recv',
+        `Granted ports: ${ports.length}, of which ${matching.length} match this device. Others: ` +
+          ports
+            .filter((p) => !matching.includes(p))
+            .map((p) => {
+              const i = p.getInfo();
+              return `vid=${i.usbVendorId ?? '?'} pid=${i.usbProductId ?? '?'}`;
+            })
+            .join(', ')
+      );
+    }
+    return matching;
+  } catch (e) {
+    logLine('err', 'getPorts() failed: ' + e.message);
+    return [];
+  }
+}
+
+async function reconnectAfterProg() {
+  const deadline = Date.now() + 6000;
+  let reported = -1;
+
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+
+  while (Date.now() < deadline) {
+    /* First choice: the same port object we were already talking over. If the
+     * browser revived it, it is by construction the protocol port and no
+     * guessing is involved - the PING below only ever goes to a port this app
+     * was already using as the config port. */
+    if (device.lastPort && (await tryPort(device.lastPort))) return true;
+
+    const candidates = await knownDevicePorts();
+
+    if (candidates.length !== reported) {
+      reported = candidates.length;
+      logLine('recv', `Reconnect: the browser offers ${candidates.length} port(s) for this device.`);
+    }
+
+    /* Every candidate, in order. Web Serial's getInfo() reports only the USB
+     * vendor and product IDs, which both CDC functions of one composite device
+     * share, so there is nothing to choose between them up front - but tryPort()
+     * identifies them by listening, so trying each costs nothing but time. */
+    for (const port of candidates) {
+      if (await tryPort(port)) return true;
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  return false;
+}
+
+btnProg.addEventListener('click', async () => {
+  const want = !progOn;
+
+  btnProg.disabled = true;
+  logLine('event', `Switching the program port ${want ? 'on' : 'off'} - USB will drop and come back.`);
+
+  device.expectReenumeration = true;
+  try {
+    await device.setProg(want);
+  } catch (err) {
+    device.expectReenumeration = false;
+    logLine('err', 'PROG failed: ' + err.message);
+    renderProg();
+    return;
+  }
+
+  connDot.className = 'dot connecting';
+  connLabel.textContent = 'USB reconnecting…';
+
+  const reconnected = await reconnectAfterProg();
+  device.expectReenumeration = false;
+
+  if (reconnected) {
+    setConnected(true);
+    logLine('event', 'Reconnected');
+    await refreshProg(); /* read it back rather than assume the switch took */
+  } else {
+    setConnected(false);
+    logLine(
+      'event',
+      want
+        ? 'The program port is on, so the device now offers two ports that the browser reports ' +
+            'identically - press Connect and pick the lower-numbered one. If it turns out to be the ' +
+            'program port, this app will say so and you can pick the other.'
+        : 'The device is back on USB, but the browser needs you to choose the port again - press Connect.'
+    );
+  }
+});
+
 function setConnected(connected) {
   connDot.className = 'dot' + (connected ? ' connected' : '');
   connLabel.textContent = connected ? 'Connected' : 'Disconnected';
@@ -683,17 +905,76 @@ function setConnected(connected) {
     cutMask = 0;
     monitorChannel = null;
     pingResult.textContent = '';
+    /* Kept across a PROG switch: the device doesn't reset, and the switch is
+     * the one case where we already know what the state is about to be. */
+    if (!device.expectReenumeration) progOn = null;
   }
+  renderProg();
   renderChannelStates();
 }
 
 btnConnect.addEventListener('click', async () => {
   connDot.className = 'dot connecting';
   connLabel.textContent = 'Connecting…';
+
+  /* Try without the port chooser first. getPorts() returns the ports this page
+   * has already been granted, and needs no user gesture to do it, so once the
+   * device has been picked once there is nothing left for the user to decide -
+   * and tryPort() tells the protocol port from the program port by listening,
+   * so even with both present the right one is found without being asked.
+   *
+   * The chooser still appears the first time, which is the browser's bargain:
+   * permission comes from a user gesture and cannot be assumed. It also comes
+   * back after a browser restart if the grant was not persisted - a file://
+   * origin is not guaranteed one - so this is a shortcut, never the only path. */
+  const known = await knownDevicePorts();
+  for (const port of known) {
+    if (await tryPort(port)) {
+      setConnected(true);
+      logLine('event', 'Connected (found the device without the port chooser)');
+      await refreshProg();
+      return;
+    }
+  }
+
+  /* Say which way the shortcut failed, because the two have different fixes:
+   * no granted ports means the browser did not keep the permission (a file://
+   * origin does not reliably persist one - serve the folder over http://localhost
+   * instead), while granted ports that stay silent means the device is not
+   * answering and the picker will not help either. */
+  logLine(
+    'recv',
+    known.length === 0
+      ? 'No port has been granted to this page yet - asking the browser to choose one.'
+      : `${known.length} granted port(s), none of which announced itself - asking the browser to choose one.`
+  );
+
   try {
     await device.connect();
+
+    /* With the program port on, the browser offers two ports it describes
+     * identically (Web Serial exposes only the USB vendor and product IDs,
+     * which both CDC functions of one composite device share), so the wrong one
+     * is an easy pick. It is silent - it is a raw UART bridge, not a protocol
+     * endpoint - which would otherwise look like a dead board.
+     *
+     * The device's "!READY" banner settles it without writing anything. PING is
+     * kept as a fallback for a host that does not raise DTR on open, where the
+     * banner never fires: here the user chose this port deliberately, so the
+     * write is theirs to make - the automatic path never writes at all. */
+    try {
+      if (!(await waitForBanner())) await device.ping();
+    } catch {
+      await device.disconnect().catch(() => {});
+      setConnected(false);
+      logLine('err', 'That port did not answer the protocol. It is almost certainly the program ' +
+                     'port (the UART bridge); press Connect again and pick the other one.');
+      return;
+    }
+
     setConnected(true);
     logLine('event', 'Connected');
+    await refreshProg();
   } catch (err) {
     setConnected(false);
     logLine('err', 'Connect failed: ' + err.message);
