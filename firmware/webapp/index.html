@@ -497,6 +497,7 @@ class StingCharger extends EventTarget {
   setCharge(mask, on) { return this.send('CHARGE', [mask.toString(16).toUpperCase().padStart(3, '0'), on ? 1 : 0]); }
   setMonitor(channel, on) { return this.send('MONITOR', [channel, on ? 1 : 0]); }
   bootloader() { return this.send('BOOTLOADER'); }
+  getStatus() { return this.send('STATUS'); }
   getProg() { return this.send('PROG'); }
   setProg(on) { return this.send('PROG', [on ? 'ON' : 'OFF']); }
 }
@@ -510,9 +511,12 @@ const device = new StingCharger();
 /* Mirrors the device's own exclusivity bookkeeping (g_charge_mask/
  * g_monitor_channel in src/main.c - see PROTOCOL.md's "exclusivity"
  * section): only one channel can be measured or monitored at a time, and a
- * channel can't be charging while it is. chargeMask assumes every channel
- * charges by default, matching the firmware's own default - like the
- * firmware, it's only ever updated by a successful CHARGE, never read back. */
+ * channel can't be charging while it is. chargeMask starts at the firmware's
+ * own power-on default, every channel, and is then corrected from the device's
+ * STATUS on connect - see refreshStatus(). Assuming it was wrong: a device
+ * whose mask had been changed by an earlier session reported mask=0FF while
+ * this page drew "Charging" against all ten, including two channels the device
+ * was deliberately keeping off the rail. */
 /* Beacon number per channel, as the device reported it in its last !MEAS. Undefined
  * until it does, in which case the table falls back to channel + 1 - which is this
  * firmware's own rule, so the fallback is right for it and wrong only for firmware that
@@ -523,6 +527,11 @@ let chargeMask = (1 << NUM_CHANNELS) - 1;
 /* Channels the device keeps off the charger as cut, from its last !PANEL -
  * whatever chargeMask says. Unknown until a button scan, so assumed none. */
 let cutMask = 0;
+/* The last millivolt reading per channel, kept so the voltage cell can be
+ * re-rendered when the cut mask changes. !MEAS lines arrive before the !PANEL
+ * that carries the mask, so the first scan after connecting would otherwise
+ * print numbers for channels it is about to call cut. */
+const lastMv = new Array(NUM_CHANNELS).fill(null);
 let monitorChannel = null;
 
 const el = (id) => document.getElementById(id);
@@ -728,10 +737,34 @@ async function measureChannel(ch) {
 }
 
 function setVoltage(ch, mv) {
+  lastMv[ch] = mv;
+  renderVoltage(ch);
+}
+
+/* A cut channel has no cell, so there is nothing to hold its node: once the
+ * drain lets go, the reading is whatever the floating input drifts to during
+ * the settle and the sample average. Measured on one board with a healthy
+ * drain (DRAIN reported probe=4094,11), twenty consecutive reads of one cut
+ * channel returned 6 to 241 mV, while a channel with a cell on it held 2158 to
+ * 2161 mV across the same twenty. So the number is noise, and printing it to
+ * the millivolt invites the reader to treat it as a measurement. Show the
+ * device's own verdict instead, and keep the figure in the tooltip for anyone
+ * who wants it. */
+function renderVoltage(ch) {
   const span = el('mv-' + ch);
   if (!span) return;
-  span.textContent = mv + ' mV';
+  const mv = lastMv[ch];
+  const isCut = (cutMask & (1 << ch)) !== 0;
+  if (isCut) {
+    span.textContent = '\u2014';
+    span.className = 'mv unknown';
+    span.title = mv == null ? 'No cell on this channel'
+      : 'No cell on this channel - the input floats, and last read ' + mv + ' mV';
+    return;
+  }
+  span.textContent = mv == null ? '\u2014' : mv + ' mV';
   span.className = 'mv ' + mvClass(mv);
+  span.title = '';
 }
 
 async function toggleMonitor(ch) {
@@ -760,6 +793,8 @@ function renderChannelStates() {
     const isMonitored = ch === monitorChannel;
     const isCut = (cutMask & (1 << ch)) !== 0;
     const isCharging = !isMonitored && !isCut && (chargeMask & (1 << ch)) !== 0;
+
+    renderVoltage(ch);
 
     const status = el('status-' + ch);
     status.textContent = isMonitored ? 'Monitoring' : isCharging ? 'Charging' : isCut ? 'Idle (cut)' : 'Idle';
@@ -858,6 +893,34 @@ function renderProg() {
   progState.classList.toggle('on', progOn === true);
   btnProg.textContent = (progOn ? 'Turn off' : 'Turn on') + ' (USB reconnects)';
   btnProg.disabled = !device.connected || !known;
+}
+
+/* Ask the device what it is actually doing, rather than assuming. STATUS answers
+ * the charge mask, the cut mask and the monitored channel in one line, all of
+ * which this page would otherwise only learn by having issued the commands
+ * itself - which is wrong for any state set before the page was loaded. */
+async function refreshStatus() {
+  let fields;
+  try {
+    fields = await device.getStatus();
+  } catch (err) {
+    logLine('err', 'Could not read the device state: ' + err.message);
+    return;
+  }
+  const get = (key) => {
+    const hit = fields.find((f) => f.startsWith(key + '='));
+    return hit === undefined ? null : hit.slice(key.length + 1);
+  };
+  const mask = get('mask');
+  const cut = get('cut');
+  const mon = get('mon');
+  if (mask !== null) chargeMask = parseInt(mask, 16);
+  if (cut !== null) cutMask = parseInt(cut, 16);
+  if (mon !== null) {
+    const ch = parseInt(mon, 10);
+    monitorChannel = ch >= 0 ? ch : null;
+  }
+  renderChannelStates();
 }
 
 async function refreshProg() {
@@ -1214,6 +1277,7 @@ function setConnected(connected) {
     /* Reset to the device's own power-on defaults - see PROTOCOL.md. */
     chargeMask = (1 << NUM_CHANNELS) - 1;
     cutMask = 0;
+    lastMv.fill(null);
     monitorChannel = null;
     pingResult.textContent = '';
     /* Kept across a PROG switch: the device doesn't reset, and the switch is
@@ -1244,6 +1308,7 @@ btnConnect.addEventListener('click', async () => {
     if (await tryPort(port)) {
       setConnected(true);
       logLine('event', 'Connected (found the device without the port chooser)');
+      await refreshStatus();
       await refreshProg();
       return;
     }
@@ -1286,6 +1351,7 @@ btnConnect.addEventListener('click', async () => {
 
     setConnected(true);
     logLine('event', 'Connected');
+    await refreshStatus();
     await refreshProg();
   } catch (err) {
     setConnected(false);
