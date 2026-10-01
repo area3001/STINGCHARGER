@@ -585,7 +585,10 @@ device.addEventListener('scandone', () => {
    * connection - see Mux_Connect_Charger() in src/main.c. */
   monitorChannel = null;
   renderChannelStates();
-  logLine('event', 'Button-triggered scan complete');
+  /* Not necessarily the button any more: a sweep also comes from the device's own
+   * timer, from the SCAN command, and as a replay when a host connects. The log should
+   * not assert which one it was. */
+  logLine('event', 'Channel sweep complete');
 });
 
 function mvClass(mv) {
