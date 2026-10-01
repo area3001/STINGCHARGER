@@ -1186,6 +1186,7 @@ static void Uart_Bridge_Service(void)
  */
 
 #define PROTOCOL_LINE_MAX  (64)
+#define PROTOCOL_TAG_MAX   (8) /* documented in PROTOCOL.md; enforced in Protocol_Process_Line() */
 #define PROTOCOL_CHARGE_MASK_MAX ((1u << NUM_CHANNELS) - 1) /* 0x3FF: one bit per channel */
 
 static char protocol_line_buf[PROTOCOL_LINE_MAX];
@@ -1808,9 +1809,15 @@ static void Protocol_Cmd_Status(const char *tag, char *cursor)
 {
     (void)cursor;
 
-    Protocol_Send(tag, "OK", "mask=%03X cut=%03X prs=%03X mon=%d drn=%u scn=%u cc=%u pc=%u",
+    /* This has to fit PROTOCOL_LINE_MAX with the longest tag a host may legally use,
+     * which is 8 characters - not merely with the short tags it gets tested with. The
+     * first version of this reply was 53 characters of payload and failed with ERR LEN
+     * from a 5-character tag upwards. `scn` went: a startup scan always runs, so it was
+     * always 1 and told nobody anything. Worst case now is 47 payload characters, which
+     * leaves a few bytes spare at 8 characters of tag. */
+    Protocol_Send(tag, "OK", "mask=%03X cut=%03X prs=%03X mon=%d drn=%u cc=%u pc=%u",
                   (unsigned)g_charge_mask, (unsigned)g_cut_mask, (unsigned)g_present_mask,
-                  (int)g_monitor_channel, (unsigned)g_drain_fitted, (unsigned)g_have_scanned,
+                  (int)g_monitor_channel, (unsigned)g_drain_fitted,
                   (unsigned)Chg_Connected(), (unsigned)Prg_Connected());
 }
 
@@ -1909,6 +1916,16 @@ static void Protocol_Process_Line(char *line)
     if (tag == NULL)
     {
         Protocol_Send("-", "ERR", "PARSE missing tag");
+        return;
+    }
+
+    /* The documented maximum is 8 characters, and it is worth enforcing rather than
+     * tolerating: every reply echoes the tag, so an over-long one eats the line budget
+     * and turns an ordinary command into ERR LEN. Reported as an unsolicited event
+     * because echoing the offending tag back is what we are refusing to do. */
+    if (strlen(tag) > PROTOCOL_TAG_MAX)
+    {
+        Protocol_Send_Event("ERR PARSE tag longer than %u bytes", (unsigned)PROTOCOL_TAG_MAX);
         return;
     }
 

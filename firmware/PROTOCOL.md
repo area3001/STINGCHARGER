@@ -55,7 +55,7 @@ Error codes:
 
 | Code | Meaning |
 |-|-|
-| `PARSE` | line didn't start with `>`, or was missing a tag/command |
+| `PARSE` | line didn't start with `>`, was missing a tag/command, or used a tag longer than 8 characters |
 | `CMD` | unrecognized command |
 | `ARGS` | wrong number of arguments |
 | `RANGE` | an argument parsed but is out of range (bad channel, mask, or flag) |
@@ -364,7 +364,7 @@ No args. Reports what the firmware already knows but previously showed only as L
 colours, or as a side effect of waiting for the next `!PANEL`:
 
 ```
-<tag> OK mask=3FF cut=07F prs=380 mon=-1 drn=1 scn=1 cc=1 pc=1
+<tag> OK mask=3FF cut=07F prs=380 mon=-1 drn=1 cc=1 pc=1
 ```
 
 | field | meaning |
@@ -374,12 +374,15 @@ colours, or as a side effect of waiting for the next `!PANEL`:
 | `prs` | channels the last sweep found a cell in |
 | `mon` | channel on the external monitor header, `-1` for none |
 | `drn` | is the 100k across `P1` fitted? |
-| `scn` | has a sweep run yet? |
 | `cc` | charge flex connected |
 | `pc` | program flex connected |
 
 Masks are in channel numbering, `0` being the first cell used — the same numbering
 `CHARGE` takes and `MEAS` reports.
+
+The reply is sized to fit `PROTOCOL_LINE_MAX` with the longest legal tag, 8 characters -
+not merely with the short tags a test tends to use. An earlier version did not, and came
+back as `ERR LEN` for any tag of 5 characters or more.
 
 **`drn` is the field worth having.** Without that resistor the node drain is a no-op
 (see `Mux_Drain()` in `src/main.c`), so a measurement that depends on draining
@@ -432,7 +435,14 @@ which matters because `prog` is a transparent bridge to the UART bus shared by
 all ten tags: probing it to find out what it is delivers those bytes to every
 beacon. `prog` never sends this, or anything else of its own.
 
-Arrives about 55 ms after the port is opened. It is an optimisation, not a
+Arrives about 55 ms after the port is opened.
+
+**Wait for it before sending commands.** Anything written to the port before the device
+has finished configuring its receive endpoint is simply lost - seen once as a `STATUS`
+sent during the connect burst that was never answered, while later ones were fine. The
+banner is the earliest moment the device is known to be listening.
+
+It is an optimisation, not a
 handshake: a host that does not raise DTR never sees it, so a client that depends
 on identifying the port should fall back to `PING`. Only this port announces -
 a banner on `prog` would corrupt the byte stream it exists to carry.
