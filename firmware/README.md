@@ -15,7 +15,8 @@ Sting Charger is a 10-channel battery charger/monitor controller:
   are an overall status indicator, then 3 per battery channel in reverse
   order: CH9 is LEDs 3-5 and CH0 is LEDs 30-32.
 * A user button (SW1, `PA4`) that triggers a scan of all 10 channels on
-  each press - see "Channel scan" below.
+  each press - see "Channel scan" below. One scan also runs at startup, so the
+  board has measured the panel before anyone asks it anything.
 * T1 + a 470R resistor bank: a MOSFET-switched "dummy load" for
   test/calibration purposes, toggled on/off every
   `DUMMY_LOAD_TOGGLE_INTERVAL_S` seconds by a TIM3 timer interrupt (see

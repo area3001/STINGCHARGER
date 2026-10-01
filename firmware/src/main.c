@@ -1602,6 +1602,13 @@ int main(void)
 
     PRINT("Sting Charger firmware started, SystemClk: %u\r\n", (unsigned)SystemCoreClock);
 
+    /* Scan once at startup, so the board knows what is in front of it before
+     * anyone asks. Without this the charge mask's default of "everything" is all
+     * the display has to go on, and every slot looks connected until someone
+     * presses the button - including the empty ones. Reuses the button's own
+     * path, so the VU meter and the IRQ re-arm behave exactly as for a press. */
+    g_scan_requested = 1;
+
     while (1)
     {
         USB_CDC_Poll();
