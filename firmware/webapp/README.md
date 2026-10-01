@@ -71,12 +71,19 @@ to the program connector and does **not** speak this protocol.
   `.bin` (`.hex` and `.elf` work too) and press **Flash**: the board is asked to
   reboot into WCH's ISP bootloader with the `BOOTLOADER` command, the image is
   written and verified, and the reset at the end brings the application firmware
-  back up - after which the app reconnects itself. The chip is identified first and
-  a write is refused unless the bootloader reports `0x5623`, the CH32X035G8U6.
-  That is checked as the raw `(chipId, deviceType)` pair rather than by name,
-  because `wchisp-web`'s built-in chip database has no entry for this part and
-  prints it as `Unknown[0x5623]` - a name check rejects the very chip this firmware
-  is built for.
+  back up - after which the app reconnects itself. A write is refused unless the
+  bootloader reports `0x5623`, the CH32X035G8U6. That is checked as the raw
+  `(chipId, deviceType)` pair rather than by name, because `wchisp-web`'s built-in
+  chip database has no entry for this part and prints it as `Unknown[0x5623]` - a
+  name check rejects the very chip this firmware is built for.
+
+  **That check establishes the part, not the board.** Any other CH32X035 reports
+  the same values and would pass it. What ties the operation to this board is the
+  step before: `BOOTLOADER` is sent over the port that answered this protocol, so
+  the board that reboots into ISP is certainly the charger. The hole that leaves is
+  a *second* board already sitting in ISP, which the browser's device dialog cannot
+  distinguish - so unplug other CH32 boards before flashing, which the panel says
+  too.
 
   Two notes on how this is put together. The ISP work is done by
   [`wchisp-web`](https://www.npmjs.com/package/wchisp-web), loaded from a CDN at a

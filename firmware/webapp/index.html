@@ -256,6 +256,14 @@
       back into the application. The chip is identified and the write verified before
       the board is released. Needs a Chromium-based browser with WebUSB.
     </p>
+    <p class="flash-note">
+      <strong>Disconnect other CH32 boards first.</strong> The chip check below
+      confirms a CH32X035G8U6, which is not the same as confirming <em>this</em>
+      board — another CH32X035 would pass it. The board rebooted into the
+      bootloader is definitely this one, because the reboot goes over the port that
+      answered this protocol; but if a second board is sitting in ISP at the same
+      time, the browser's device dialog cannot tell you which is which.
+    </p>
     <div class="flash-row">
       <input type="file" id="fw-file" accept=".bin,.hex,.elf">
       <button id="btn-flash" disabled>Flash</button>
@@ -1005,7 +1013,18 @@ btnProg.addEventListener('click', async () => {
  * simply costs one failed attempt that clears it.
  * ------------------------------------------------------------------- */
 
-/* Guard against writing an image built for a different part. Compared as the raw
+/* Guard against writing an image built for a different part.
+ *
+ * Worth being clear about what this does and does not catch. It establishes the
+ * part, not the board: another CH32X035 - the blooppad is the same
+ * CH32X035G8U6 - reports exactly these values and would pass. What ties the
+ * operation to this board is the step before it, where BOOTLOADER is sent over
+ * the port that answered this protocol, so the board that reboots into ISP is
+ * certainly the charger. The residual hole is a second board already sitting in
+ * ISP, which the browser's chooser cannot distinguish; hence the warning in the
+ * panel to unplug other boards.
+ *
+ * Compared as the raw
  * (chipId, deviceType) pair the bootloader reports rather than by name, because
  * wchisp-web's built-in chip database has no entry for this one: it prints the
  * CH32X035G8U6 as "Unknown[0x5623]", so a name check rejects the very part this
