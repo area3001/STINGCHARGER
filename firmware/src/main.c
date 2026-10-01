@@ -143,6 +143,17 @@
  * session, and losing the confirmation makes the command look broken. */
 #define PROG_SWITCH_DELAY_MS (250)
 
+/* How often the board re-measures every channel on its own.
+ *
+ * Without this the only readings the board ever has are from boot and from a
+ * button press, so the status LEDs and the charge display assert a verdict as old
+ * as the last time somebody asked - "all full" stays lit after the sheet has been
+ * swapped, and a sheet that fills up while nobody is looking never turns green.
+ *
+ * A sweep costs tens of milliseconds per channel with that channel off the
+ * charger, so a minute's period gives up well under 1% of charging time. */
+#define AUTO_SCAN_PERIOD_MS (60000)
+
 /* Per-channel voltage scan (triggered by the user button - see
  * Scan_Channel()): settle time after clearing/making a CH446Q crosspoint,
  * and how many ADC samples to average per channel. */
@@ -405,6 +416,17 @@ static uint32_t vu_meter_off_in_ms = 0;
  * commanding port down with it - see PROG_SWITCH_DELAY_MS. */
 static uint8_t prog_switch_to = 0;
 static uint32_t prog_switch_in_ms = 0;
+
+/* Milliseconds until the next unprompted channel sweep, counted down per
+ * main-loop iteration - see AUTO_SCAN_PERIOD_MS. Reset by any scan, so a button
+ * press also postpones the next automatic one. */
+static uint32_t auto_scan_in_ms = AUTO_SCAN_PERIOD_MS;
+
+/* Set when the scan the main loop is about to run was not asked for by a person:
+ * it reports and updates exactly as a button scan does, but leaves the channel
+ * LEDs showing charge status instead of taking them over with the VU meter. A
+ * display that reshuffles itself every minute is worse than no display. */
+static volatile uint8_t g_scan_quiet = 0;
 
 /* -----------------------------------------------------------------------
  * WS2812 LED driver (SPI1 + DMA, PA7)
@@ -749,7 +771,7 @@ static uint16_t Bat_Mon_Read_mV_Averaged(uint8_t samples)
  */
 static uint8_t Prg_Connected(void);
 
-#define STATUS_BREATHE_MS (2600) /* charging: dim -> bright -> dim */
+#define STATUS_BREATHE_MS (2600) /* shared by both activity pulses - see Update_Status_Leds() */ /* charging: dim -> bright -> dim */
 #define STATUS_IDLE_MS    (4000) /* idle heartbeat: slower, much dimmer */
 #define STATUS_BLINK_MS   (1600) /* attention blink for a missing drain resistor */
 
@@ -800,7 +822,23 @@ static void Update_Status_Leds(uint8_t chg_connected)
     /* 1: activity - never fully off, so a hung board is distinguishable */
     if (charging && selected && all_charged)
     {
-        leds[STATUS_LED_BASE + 1] = (ws2812b_color_t){.g = 0x40, .r = 0x00, .b = 0x00};
+        /* Green, but pulsing rather than solid: every selected cell read full at
+         * the last sweep, and the charger is still pushing into them, because
+         * nothing here terminates a charge - there is no current sense to
+         * terminate on. Solid green would claim the job is finished when what is
+         * true is "full as far as voltage can tell, and still connected".
+         *
+         * Deliberately a deep pulse: nearly dark to brighter than any other state
+         * here. Perceived brightness goes roughly as the square of the PWM value,
+         * so a narrow range reads as a steady light with a flicker in it rather
+         * than as a pulse - the first attempt at this ran 0x16..0x40, a 2.9x
+         * ratio, and was too subtle to notice. This is ~56x.
+         *
+         * Same period as the amber breathe below, on purpose: colour already says
+         * which state this is, so giving the two different periods only made the
+         * board look busier without telling anyone anything. */
+        uint8_t v = Status_Wave(STATUS_BREATHE_MS, 0x02, 0x70);
+        leds[STATUS_LED_BASE + 1] = (ws2812b_color_t){.g = v, .r = 0x00, .b = 0x00};
     }
     else if (charging)
     {
@@ -2124,8 +2162,16 @@ static void Run_Channel_Scan(void)
     }
 
     /* Start (or restart) the VU-meter display timeout - see
-     * vu_meter_off_in_ms's decrement in the main loop. */
-    vu_meter_off_in_ms = VU_METER_DISPLAY_S * 1000;
+     * vu_meter_off_in_ms's decrement in the main loop. Skipped for an automatic
+     * sweep: nobody is watching for the result of a scan they did not ask for, and
+     * the VU meter would hide the charge display most of the time. */
+    if (!g_scan_quiet)
+    {
+        vu_meter_off_in_ms = VU_METER_DISPLAY_S * 1000;
+    }
+
+    /* Whatever prompted this one, the next automatic sweep is a full period away. */
+    auto_scan_in_ms = AUTO_SCAN_PERIOD_MS;
 }
 
 /* -----------------------------------------------------------------------
@@ -2184,17 +2230,39 @@ int main(void)
         Uart_Bridge_Service();
         Protocol_Service();
 
+        /* Time for an unprompted sweep? Deferred rather than skipped while a host
+         * holds a channel on the external monitor, because taking the crosspoint
+         * away underneath it would break the measurement someone is in the middle
+         * of - it will be due again next pass. */
+        if (auto_scan_in_ms > MAIN_LOOP_PERIOD_MS)
+        {
+            auto_scan_in_ms -= MAIN_LOOP_PERIOD_MS;
+        }
+        else if (!g_scan_requested && g_monitor_channel < 0)
+        {
+            g_scan_quiet = 1;
+            g_scan_requested = 1;
+        }
+
         if (g_scan_requested)
         {
+            uint8_t was_quiet = g_scan_quiet;
+
             g_scan_requested = 0;
             Run_Channel_Scan();
+            g_scan_quiet = 0;
 
-            /* Re-arm the button IRQ: by now the scan (tens of ms per
-             * channel) plus this guard delay have long outlasted any
-             * contact bounce from the press that triggered it. */
-            Delay_Ms(BUTTON_DEBOUNCE_MS);
-            EXTI_ClearITPendingBit(BUTTON_EXTI_LINE);
-            NVIC_EnableIRQ(BUTTON_EXTI_IRQ);
+            if (!was_quiet)
+            {
+                /* Re-arm the button IRQ: by now the scan (tens of ms per
+                 * channel) plus this guard delay have long outlasted any
+                 * contact bounce from the press that triggered it. The IRQ is
+                 * only masked by a press, so an automatic sweep must not touch
+                 * it - doing so would unmask it while a press is still bouncing. */
+                Delay_Ms(BUTTON_DEBOUNCE_MS);
+                EXTI_ClearITPendingBit(BUTTON_EXTI_LINE);
+                NVIC_EnableIRQ(BUTTON_EXTI_IRQ);
+            }
         }
 
         /* After the PROG reply has had PROG_SWITCH_DELAY_MS of USB_CDC_Poll()
