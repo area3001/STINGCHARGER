@@ -134,9 +134,15 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
   functions), both wired into `main.c` - see "Channel scan" and "UART <-> USB
   bridge". Only the first is enumerated unless the `PROG` command asks for the
   second.
-* **SW2** (near the USB D+/D- lines, pulled up through R7) does not appear
-  to connect to any MCU GPIO on the schematic; its purpose is unclear and
-  it is not used by this firmware.
+* **SW2** is the **boot button**: it grounds `PC17`/`UD+` - which is the USB `D+`
+  line and also this part's boot pin - and is pulled up through `R7`. The
+  schematic annotates that pin `BOOT`. Holding it while the board is powered up
+  enters WCH's ISP bootloader; see "Flashing". Not used by this firmware, which
+  reaches ISP in software instead (`BOOTLOADER` in `PROTOCOL.md`), but it is the
+  way in when the firmware does not run or does not enumerate.
+* **SW3** is the **power on/off slider**. Together with SW2 it is the whole boot
+  sequence - off, hold SW2, on - so the USB cable never has to be touched. Neither
+  switch is marked on the silkscreen, which is on the list for the next revision.
 
 ### Pinout
 
@@ -406,11 +412,11 @@ straight into ISP, so the button sequence below is only needed when the firmware
 not running or does not enumerate. The upload must follow immediately - the
 bootloader times out in a few seconds.
 
-The easiest way to flash Sting Charger is using the USB-C port and a tool like
-[wchisp](https://github.com/ch32-rs/wchisp). First, disconnect the USB cable. While holding
-`PC17`/`BOOT` low (this is J1's USB `D+` line - there is no dedicated boot button or test point
-broken out on this board per the schematic, so this means shorting `D+` to GND directly at the
-USB-C connector), reconnect the USB cable. Then run:
+From a shell with [wchisp](https://github.com/ch32-rs/wchisp): switch the board off
+with **SW3** (the power slider), hold **SW2** - the boot button, which grounds
+`PC17`/`BOOT`, J1's USB `D+` line - and switch SW3 back on while holding it. This is
+the "SW2/SW3 sequence" `PROTOCOL.md` refers to; the USB cable can stay plugged in.
+Then run:
 
 ```
 wchisp flash <path to the firmware.bin file>
