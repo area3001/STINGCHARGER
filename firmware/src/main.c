@@ -2022,12 +2022,33 @@ static void Protocol_Dispatch(const char *tag, char *cursor)
  * stray blank lines). */
 static void Protocol_Process_Line(char *line)
 {
-    if (line[0] != '>')
+    /* Resynchronise rather than reject. A line that does not begin with '>' may still
+     * contain a request: one stray byte ahead of it - which is what a host's port open can
+     * produce, between asserting DTR and flushing its terminal settings - used to cost the
+     * whole line, silently, because the test was on the first character alone.
+     *
+     * Measured rather than guessed, and narrower than it first looked: opening the port and
+     * sending immediately loses nothing, 0 of 20. What loses a command is the first one
+     * after a RESET or re-enumeration - 3 of 4 on the old firmware, 8 of 8 answered on this
+     * one, whether sent before the !READY banner or after it. So the stray byte comes with
+     * the host's first open of a port that has just come back, not with every open.
+     *
+     * So skip to the last '>' in the line and parse from there. The last, not the first,
+     * because a truncated earlier request should not swallow a complete later one. */
+    char *start = NULL;
+    for (char *p = line; *p != '\0'; p++)
+    {
+        if (*p == '>')
+        {
+            start = p;
+        }
+    }
+    if (start == NULL)
     {
         return;
     }
 
-    char *cursor = line + 1;
+    char *cursor = start + 1;
     char *tag = Protocol_Next_Token(&cursor);
     if (tag == NULL)
     {

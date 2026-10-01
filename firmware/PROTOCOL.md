@@ -363,6 +363,21 @@ about to stop.
 becomes a no-op and the sweep stops trusting its level test, which is how a unit that
 never had the resistor behaves. A reset, or a plain `DRAIN`, undoes it.
 
+**What that reveals is worth knowing before anyone builds a board without the resistor.**
+Measured with `DRAIN 0` on a board holding three full cells and seven empty slots:
+
+- the seven empty slots read **2642-2700 mV** — an empty slot looks like a full cell,
+  because without the drain the shared `BAT_MON` bus keeps the previous reading;
+- `prs` went to **000**. Without the level test, presence rests on pull-down alone, and
+  pull-down only sees a cell that is *drawing*. A sheet of full cells therefore reads as
+  **no sheet at all**.
+
+So the resistor is not a refinement. Without it the board cannot tell a full cell from an
+empty slot in either direction.
+
+Note also that `cut` and `prs` are whatever the last sweep concluded: restoring the drain
+does not refresh them, the next `SCAN` does.
+
 The probe clears the crosspoint, so charging is restored when it finishes.
 
 ### `RAIL` - the rail pass presence detection is computed from
@@ -375,7 +390,14 @@ No args.
 `rail` is the bare charge rail in ADC counts, `pulled` the channels sitting at least
 `thr` counts below it, and `margin` each channel's own distance below the rail.
 
-**That margin is the number presence detection thresholds, and it is available nowhere
+**`pulled` is not presence.** It is the pull-down test alone. Presence — `prs` in `STATUS`,
+and what `!PANEL` is derived from — is pull-down **or** a held level, so the two legitimately
+disagree: measured on a board with three full cells, `pulled=000` against `prs=380`, because
+a full cell pulls the rail down by only 10-12 counts against a threshold of 200 and is
+present by level instead. A flat cell would show a large margin and appear in both. Do not
+read `pulled` as "which slots have cells".
+
+**The margin is the number the pull-down test thresholds, and it is available nowhere
 else.** `MEAS` measures a cell with its channel taken *off* the rail, which is a different
 quantity. A channel a few counts either side of `thr` is a presence verdict about to flip,
 and through `!PANEL` or `STATUS`'s `prs` it looks exactly like a solid one.
@@ -479,10 +501,23 @@ beacon. `prog` never sends this, or anything else of its own.
 
 Arrives about 55 ms after the port is opened.
 
-**Wait for it before sending commands.** Anything written to the port before the device
-has finished configuring its receive endpoint is simply lost - seen once as a `STATUS`
-sent during the connect burst that was never answered, while later ones were fine. The
-banner is the earliest moment the device is known to be listening.
+**Wait for it before sending commands.** Anything written to the port before the device has
+armed its receive endpoint is lost - seen on two of three boots, always the query sent ahead
+of the banner, every later one answered.
+
+Waiting is necessary but was not the whole story, and the rest of it is now fixed. A first
+command sent three seconds *after* the banner was also dropped, which that explanation does
+not cover. The cause was on this side: a line was discarded outright unless its very first
+character was `>`, so one stray byte ahead of a request cost the whole line, silently.
+
+The condition is narrow and was measured: opening the port and sending immediately loses
+nothing (0 of 20), but the first command after a **reset or re-enumeration** did - 3 of 4 on
+the old firmware. The parser now resynchronises to the last `>` in a line, which absorbs a
+stray prefix, and 8 of 8 post-reset first commands were answered afterwards, whether sent
+before the banner or after it.
+
+So waiting for `!READY` remains the documented rule, but a host that jumps the gun is no
+longer punished for it.
 
 It is an optimisation, not a
 handshake: a host that does not raise DTR never sees it, so a client that depends
