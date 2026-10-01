@@ -356,6 +356,14 @@ static uint16_t g_charge_mask = (1u << NUM_CHANNELS) - 1;
  * recomputed by every scan. */
 static uint16_t g_cut_mask = 0;
 
+/* What the last scan found, kept so the idle display can tell "on the rail with
+ * a cell in it" from "on the rail with nothing in it". Run_Channel_Scan()
+ * computed this and threw it away, so every channel the charge mask selected
+ * looked identical whether or not it held a cell - and the mask defaults to all
+ * ten. */
+static uint16_t g_present_mask = 0;
+static uint8_t  g_have_scanned = 0;
+
 /* Whether a channel goes on the charger: selected, and not cut. */
 #define CHANNEL_CHARGES(ch) ((((g_charge_mask & (uint16_t)~g_cut_mask) >> (ch)) & 1u) != 0)
 
@@ -538,9 +546,10 @@ static void Set_Channel_Fault(uint8_t channel)
  * board can know: there is no current sense, so a full cell on the rail looks
  * the same as a filling one. Dim, because this is on for hours.
  *
- *   blue    - on the charge rail
- *   purple  - on the external monitor, so off the rail (see MONITOR)
- *   off     - not charging (excluded with CHARGE <mask> 0, or cut)
+ *   blue, three  - on the charge rail with a cell in the slot
+ *   blue, one    - on the rail, but no scan has run, so the slot is unconfirmed
+ *   purple       - on the external monitor, so off the rail (see MONITOR)
+ *   off          - not charging, or charging an empty slot
  *
  * Needs its own colours: red, yellow and green belong to the VU meter and the
  * fault indication, so a charge status cannot be misread as a measurement. */
@@ -550,18 +559,32 @@ static void Set_Channel_Charge_Status(void)
     {
         ws2812b_color_t color = {0};
 
+        uint8_t lit = LEDS_PER_GROUP;
+
         if (g_monitor_channel == (int8_t)channel)
         {
             color = (ws2812b_color_t){.g = 0x00, .r = 0x08, .b = 0x10}; /* purple: monitored */
         }
         else if (CHANNEL_CHARGES(channel))
         {
-            color = (ws2812b_color_t){.g = 0x00, .r = 0x00, .b = 0x10}; /* blue: charging */
+            if (!g_have_scanned)
+            {
+                /* On the rail, but nothing is known about the slot yet. One LED
+                 * rather than three says "connected, unconfirmed": the board
+                 * should not claim ten cells before it has looked. */
+                color = (ws2812b_color_t){.g = 0x00, .r = 0x00, .b = 0x10};
+                lit = 1;
+            }
+            else if (g_present_mask & (1u << channel))
+            {
+                color = (ws2812b_color_t){.g = 0x00, .r = 0x00, .b = 0x10}; /* blue: charging a cell */
+            }
+            /* else: on the rail with nothing in it - stays dark */
         }
 
         for (int i = 0; i < LEDS_PER_GROUP; i++)
         {
-            leds[CHANNEL_LED(channel, i)] = color;
+            leds[CHANNEL_LED(channel, i)] = (i < lit) ? color : (ws2812b_color_t){0};
         }
     }
 }
@@ -1516,6 +1539,8 @@ static void Run_Channel_Scan(void)
     }
 
     uint16_t present = Present_Mask(rail0, node);
+    g_present_mask = present;
+    g_have_scanned = 1;
     uint8_t first = Panel_First_On_Sheet(present);
     uint16_t faults = 0;
 
