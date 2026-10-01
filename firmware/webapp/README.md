@@ -34,8 +34,16 @@ to the program connector and does **not** speak this protocol.
 
 ## What it does
 
-- **Channels table**, labelled CH1 to CH10 - one more than the protocol's
-  `0`-`9` channel numbers, which are what the log shows: a Charging/Monitoring/Idle status badge per channel,
+- **Tags table**, one row per position on the charger. Each is labelled by the
+  **tag** in it, 1 to 10, with the **protocol channel** that addresses it beside
+  it in small type - `Tag 1 ch0` through `Tag 10 ch9`. Both are there on purpose:
+  the tag number is what a person is looking at and what the board's own
+  documentation counts from 1, while the channel is what the device speaks and
+  what every event line in the log says. Showing one while meaning the other is
+  how an off-by-one reaches a bug report. Note that naming a tag implies a
+  numbering convention, and this project has two - see the repository's
+  `NUMBERING.md`; this table follows the firmware's own, tag `n+1` for channel
+  `n`. Per row: a Charging/Monitoring/Idle status badge,
   its voltage (via `MEAS`, colored the same red/empty - yellow/charging -
   green/full as the board's LEDs), an enable toggle (`ENABLE`), and a
   connect/disconnect button for the external-monitor header (`MONITOR`).
@@ -67,9 +75,9 @@ to the program connector and does **not** speak this protocol.
   would refuse it) and that channel's charge-selection checkbox is
   disabled too.
 - **Measure all**: runs `MEAS` on every channel in sequence, then fills in
-  the **Sheet** column. Tags come off the sheet one at a time, CH1 first and
-  CH10 last, with none skipped, so every channel below the lowest one reading
-  a cell shows as **Cut**. An empty channel above that point can't have been
+  the **Sheet** column. Tags come off the sheet one at a time, tag 1 first and
+  tag 10 last, with none skipped, so every tag below the lowest one reading
+  a cell shows as **Cut**. An empty position above that point can't have been
   cut, so it shows as **Dead or bad contact**. A button scan on the board
   fills in the same column from its `!PANEL` event, which is the better
   answer: "Measure all" only has voltages, so it takes a flat cell (which

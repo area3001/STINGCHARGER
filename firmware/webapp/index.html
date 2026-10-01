@@ -95,6 +95,11 @@
   tbody tr:nth-child(even) { background: var(--row-alt); }
   th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; }
 
+  .pos { white-space: nowrap; }
+  .pos-ch {
+    color: var(--muted); font-size: 11px; margin-left: 6px;
+    font-variant-numeric: tabular-nums;
+  }
   .mv { font-variant-numeric: tabular-nums; font-weight: 600; }
   .mv.empty { color: var(--err); }
   .mv.charging { color: var(--warn); }
@@ -184,12 +189,12 @@
 <div class="layout">
   <div>
     <div class="panel">
-      <h2>Channels</h2>
+      <h2>Tags</h2>
       <p class="note">
-        Only one channel at a time can be measured or connected to the external monitor,
-        and a channel can't be charging while it's being measured or monitored (and vice versa) -
-        the device handles the switch-over automatically for whichever single channel is involved,
-        without disturbing any other channel.
+        Only one tag at a time can be measured or connected to the external monitor,
+        and a tag can't be charging while it's being measured or monitored (and vice versa) -
+        the device handles the switch-over automatically for whichever single tag is involved,
+        without disturbing any other.
       </p>
       <div class="actions-row">
         <button id="btn-measure-all" disabled>Measure all</button>
@@ -199,8 +204,8 @@
       <table>
         <thead>
           <tr>
-            <th><input type="checkbox" id="sel-all" title="Select or deselect all channels"></th>
-            <th>Channel</th>
+            <th><input type="checkbox" id="sel-all" title="Select or deselect every tag"></th>
+            <th title="The tag in each position, and the protocol channel that addresses it">Tag</th>
             <th>Status</th>
             <th>Voltage</th>
             <th>Sheet</th>
@@ -553,18 +558,26 @@ function renderSheet(first, faults) {
     }
   }
   if (first === NUM_CHANNELS) {
-    logLine('event', 'No channel reads a cell: every tag cut, or the whole sheet flat');
+    logLine('event', 'No tag reads a cell: every one cut, or the whole sheet flat');
   }
 }
 
-/* Rows are labelled CH1..CH10 for people; ch itself stays the protocol's 0-9,
- * so everything sent to the device and every element id uses it unchanged. */
+/* Each row is a position on the charger: labelled by the tag that sits in it,
+ * 1..10, with the protocol channel that addresses it shown beside it in small
+ * type. Both are needed - the tag number is what a person is looking at and the
+ * board's own documentation counts tags from 1, while the channel is what the
+ * device speaks, what every event line in the log says, and what PROTOCOL.md
+ * documents. Showing one and silently meaning the other is how an off-by-one
+ * gets into a bug report.
+ *
+ * `ch` itself stays the protocol's 0-9 throughout: every command sent to the
+ * device and every element id uses it unchanged. */
 function buildRows() {
   for (let ch = 0; ch < NUM_CHANNELS; ch++) {
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td><input type="checkbox" class="ch-select" id="sel-${ch}" data-ch="${ch}"></td>
-      <td>CH${ch + 1}</td>
+      <td class="pos">Tag ${ch + 1}<span class="pos-ch">ch${ch}</span></td>
       <td><span class="status" id="status-${ch}"></span></td>
       <td><span class="mv unknown" id="mv-${ch}">-</span></td>
       <td><span class="sheet" id="sheet-${ch}">-</span></td>
@@ -713,7 +726,7 @@ btnChargeStop.addEventListener('click', () => setChargeSelected(false));
 async function setChargeSelected(on) {
   const mask = selectedMask();
   if (mask === 0) {
-    logLine('err', 'select at least one channel first');
+    logLine('err', 'select at least one tag first');
     return;
   }
   try {
