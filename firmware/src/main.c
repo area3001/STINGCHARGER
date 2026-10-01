@@ -1774,6 +1774,12 @@ static void Protocol_Cmd_Scan(const char *tag, char *cursor)
     g_scan_quiet = 1;
     g_scan_requested = 1;
     Protocol_Send(tag, "OK", "queued");
+
+    /* Push it now. The sweep runs later in this same main-loop pass and blocks for
+     * a few hundred milliseconds, so without this the acknowledgement leaves only
+     * on the next pass - arriving in the same breath as the first !MEAS rather than
+     * ahead of the work it acknowledges. */
+    USB_CDC_Poll();
 }
 
 /* STATUS: the state a host cannot otherwise ask for.
@@ -2247,6 +2253,13 @@ static void Run_Channel_Scan(void)
     PRINT("PANEL: first on sheet %u, faults %03X, cut %03X\r\n", (unsigned)first, (unsigned)faults,
           (unsigned)g_cut_mask);
 
+    /* Captured for Protocol_Report_Cached_State(), which replays this sweep to a
+     * host that connects later. Keep this next to the event below: if it is ever
+     * separated from it again, the replay reports the initial values forever and a
+     * connecting host is told there is no sheet. */
+    g_panel_first = first;
+    g_panel_faults = faults;
+
     Mux_Connect_Charger();
     if (USB_CDC_IsOpen(USB_CDC_REPORT_PORT))
     {
@@ -2317,6 +2330,10 @@ int main(void)
      * path, so the VU meter and the IRQ re-arm behave exactly as for a press. */
     g_scan_requested = 1;
 
+    /* Whether the charge flex was already there when we powered up. Not "0", which
+     * would make an already-connected panel look like a fresh insertion. */
+    uint8_t chg_was_connected = Chg_Connected();
+
     while (1)
     {
         USB_CDC_Poll();
@@ -2385,8 +2402,11 @@ int main(void)
         }
 
         /* A panel plugged in is a new sheet until a scan says otherwise, so
-         * nothing on it counts as cut yet. */
-        static uint8_t chg_was_connected = 0;
+         * nothing on it counts as cut yet. Seeded from the actual state before the
+         * loop (see chg_was_connected in main()): starting it at 0 made a flex that
+         * was already connected at power-up look newly inserted, so the very first
+         * pass threw away the startup scan's cut mask and the board then believed
+         * nothing was cut until the next sweep, a minute later. */
         uint8_t chg_connected = Chg_Connected();
         if (chg_connected && !chg_was_connected && g_cut_mask)
         {
