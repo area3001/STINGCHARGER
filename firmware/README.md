@@ -14,6 +14,18 @@ Sting Charger is a 10-channel battery charger/monitor controller:
 * 33 WS2812-style RGB LEDs on one chain (`LED.DATA`, `PA7`): the first 3
   are an overall status indicator, then 3 per battery channel in reverse
   order: CH9 is LEDs 3-5 and CH0 is LEDs 30-32.
+
+  The three status LEDs are independent indicators, not one colour:
+
+  | | |
+  |---|---|
+  | 0 link | green: panel on P2 · blue: programmer on P3 · off: neither |
+  | 1 activity | breathing amber while charging · solid green when every selected cell is charged · slow dim pulse when idle |
+  | 2 attention | red: a cell on the rail and still flat · slow amber blink: no drain resistor fitted |
+
+  LED 1 never goes fully dark, deliberately: a hung firmware is otherwise
+  indistinguishable from an idle one, and this board can flash, verify and then
+  do nothing with no USB to ask and nothing lit.
 * A user button (SW1, `PA4`) that triggers a scan of all 10 channels on
   each press - see "Channel scan" below. One scan also runs at startup, so the
   board has measured the panel before anyone asks it anything.

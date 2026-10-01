@@ -311,6 +311,9 @@ static const uint8_t bat_ch_to_x[NUM_CHANNELS] = {
  * there instead: it would short a cell through the mux. */
 static uint8_t g_drain_fitted = 0;
 
+/* Free-running counter for the STATUS animations, advanced once per main loop. */
+static uint32_t status_ms = 0;
+
 /* Drain probe verdict: BAT_MON charged from the rail must read above this, and
  * collapse to under a quarter of it on the drain. The lab self-test's criterion. */
 #define DRAIN_PROBE_MIN_COUNTS (1000)
@@ -589,16 +592,6 @@ static void Set_Channel_Charge_Status(void)
     }
 }
 
-static void Set_Status_Color(uint8_t r, uint8_t g, uint8_t b)
-{
-    for (int i = 0; i < LEDS_PER_GROUP; i++)
-    {
-        leds[STATUS_LED_BASE + i].r = r;
-        leds[STATUS_LED_BASE + i].g = g;
-        leds[STATUS_LED_BASE + i].b = b;
-    }
-}
-
 /* -----------------------------------------------------------------------
  * CH446Q analog mux driver (serial-address mode, P/-S tied to GND)
  * -----------------------------------------------------------------------
@@ -700,6 +693,120 @@ static uint16_t Bat_Mon_Counts_To_mV(uint16_t counts)
 static uint16_t Bat_Mon_Read_mV_Averaged(uint8_t samples)
 {
     return Bat_Mon_Counts_To_mV(Bat_Mon_Read_Counts_Averaged(samples));
+}
+
+
+/* -----------------------------------------------------------------------
+ * The STATUS group: three independent indicators
+ *
+ * These three LEDs were driven as one lump - all green for "pack connected", all
+ * blue for "programmer", all off otherwise - three pixels carrying one bit. They
+ * now carry three separate things:
+ *
+ *   0  link       green: panel on P2.  blue: programmer on P3.  off: neither.
+ *   1  activity   breathing amber while charging; solid green once every
+ *                 selected cell is charged; a slow dim pulse when idle.
+ *   2  attention  red when a cell is on the rail and still flat; a slow amber
+ *                 blink when the drain resistor is missing.
+ *
+ * Two of these exist because of specific things that went wrong.
+ *
+ * THE IDLE PULSE. LED 1 never goes fully dark, deliberately. A firmware that has
+ * hung looks exactly like one sitting idle: this board has flashed, verified and
+ * then done nothing at all, with no USB to ask and nothing on the LEDs. A
+ * heartbeat that stops only when the main loop stops turns that into a glance.
+ *
+ * THE FLAT-CELL ATTENTION. A cell that is present, on the rail and still below
+ * BATTERY_MV_EMPTY is not charging, whatever the mask says. One behaved exactly
+ * like that for hours - near 700 mV while its nine neighbours climbed past 2500 -
+ * and nothing on the board showed it; it was visible only over the serial link.
+ *
+ * Green is used sparingly. The channel groups already mean "charged" by green, so
+ * a status group showing green for something else reads as a full cell - three
+ * solid green LEDs beside the channels were repeatedly taken for a charged
+ * beacon. LED 1's green therefore means "all selected cells charged", the one
+ * meaning consistent with its neighbours.
+ * -----------------------------------------------------------------------
+ */
+static uint8_t Prg_Connected(void);
+
+#define STATUS_BREATHE_MS (2600) /* charging: dim -> bright -> dim */
+#define STATUS_IDLE_MS    (4000) /* idle heartbeat: slower, much dimmer */
+#define STATUS_BLINK_MS   (1600) /* attention blink for a missing drain resistor */
+
+/* Triangle wave over `period`, scaled between lo and hi. */
+static uint8_t Status_Wave(uint32_t period, uint8_t lo, uint8_t hi)
+{
+    uint32_t ph = status_ms % period;
+    uint32_t tri = (ph < period / 2) ? ph : (period - ph);
+    return (uint8_t)(lo + ((uint32_t)(hi - lo) * tri) / (period / 2));
+}
+
+static void Update_Status_Leds(uint8_t chg_connected)
+{
+    uint8_t charging = 0, all_charged = 1, selected = 0, flat_on_rail = 0;
+
+    for (uint8_t ch = 0; ch < NUM_CHANNELS; ch++)
+    {
+        if (!CHANNEL_CHARGES(ch))
+        {
+            continue;
+        }
+        selected = 1;
+        charging = 1;
+        if (channel_mv[ch] < BATTERY_MV_FULL)
+        {
+            all_charged = 0;
+        }
+        if (channel_mv[ch] >= CELL_PRESENT_MV && channel_mv[ch] < BATTERY_MV_EMPTY)
+        {
+            flat_on_rail = 1;
+        }
+    }
+
+    /* 0: link */
+    if (chg_connected)
+    {
+        leds[STATUS_LED_BASE + 0] = (ws2812b_color_t){.g = 0x40, .r = 0x00, .b = 0x00};
+    }
+    else if (Prg_Connected())
+    {
+        leds[STATUS_LED_BASE + 0] = (ws2812b_color_t){.g = 0x00, .r = 0x00, .b = 0x40};
+    }
+    else
+    {
+        leds[STATUS_LED_BASE + 0] = (ws2812b_color_t){0};
+    }
+
+    /* 1: activity - never fully off, so a hung board is distinguishable */
+    if (charging && selected && all_charged)
+    {
+        leds[STATUS_LED_BASE + 1] = (ws2812b_color_t){.g = 0x40, .r = 0x00, .b = 0x00};
+    }
+    else if (charging)
+    {
+        uint8_t v = Status_Wave(STATUS_BREATHE_MS, 6, 0x40);
+        leds[STATUS_LED_BASE + 1] = (ws2812b_color_t){.g = v, .r = v, .b = 0x00};
+    }
+    else
+    {
+        uint8_t v = Status_Wave(STATUS_IDLE_MS, 1, 10);
+        leds[STATUS_LED_BASE + 1] = (ws2812b_color_t){.g = 0x00, .r = 0x00, .b = v};
+    }
+
+    /* 2: attention */
+    if (flat_on_rail)
+    {
+        leds[STATUS_LED_BASE + 2] = (ws2812b_color_t){.g = 0x00, .r = 0x40, .b = 0x00};
+    }
+    else if (!g_drain_fitted && (status_ms % STATUS_BLINK_MS) < (STATUS_BLINK_MS / 4))
+    {
+        leds[STATUS_LED_BASE + 2] = (ws2812b_color_t){.g = 0x18, .r = 0x30, .b = 0x00};
+    }
+    else
+    {
+        leds[STATUS_LED_BASE + 2] = (ws2812b_color_t){0};
+    }
 }
 
 /* -----------------------------------------------------------------------
@@ -1675,21 +1782,11 @@ int main(void)
         }
         chg_was_connected = chg_connected;
 
-        if (chg_connected)
-        {
-            Set_Status_Color(0x00, 0x40, 0x00); /* green: battery pack connected */
-        }
-        else if (Prg_Connected())
-        {
-            Set_Status_Color(0x00, 0x00, 0x40); /* blue: programmer connected */
-        }
-        else
-        {
-            Set_Status_Color(0, 0, 0);
-        }
+        Update_Status_Leds(chg_connected);
 
         w2812_sync();
         Delay_Ms(MAIN_LOOP_PERIOD_MS);
+        status_ms += MAIN_LOOP_PERIOD_MS;
     }
 }
 
