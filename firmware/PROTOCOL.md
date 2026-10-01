@@ -274,6 +274,60 @@ distinguish a good calibration from a lucky one. The value lives in RAM only and
 does not survive a reset, deliberately - a stale calibration silently applied to a
 different board would be worse than none.
 
+### `PROG [ON|OFF]` - the UART pass-through port
+
+The device can expose a second USB-CDC port (instance 1, named `prog`) which is
+a transparent byte-for-byte bridge to the program connector's UART - the way
+beacons get flashed through the flex. It is **off by default**, so a host that
+only wants to talk to the charger sees exactly one serial port rather than
+having to work out which of two answers this protocol.
+
+- `PROG` with no argument reports the current state: `<tag> OK ON` or
+  `<tag> OK OFF`.
+- `PROG ON` adds the port, `PROG OFF` removes it. Response
+  `<tag> OK <ON|OFF>, USB reconnecting`, or `<tag> OK <ON|OFF> unchanged` if it
+  was already in that state (in which case nothing below happens).
+- `<tag> ERR ARG expected ON or OFF` for anything else. The argument is
+  uppercase, like every other token in this protocol.
+
+**The whole device leaves the USB bus and comes back.** The number of
+interfaces a USB device has is fixed for the life of a connection - the host
+reads it once, during enumeration - so a port cannot be added or removed in
+place. The device drops its pull-up for ~250 ms and re-enumerates with a
+different configuration descriptor. Consequences for a host:
+
+- *Every* port disappears and returns, including the `config` port the command
+  came in on. A terminal or a Web Serial handle on it becomes invalid; the host
+  has to reopen the port (and with Web Serial, the user may have to pick it
+  again). Measured on macOS: the reply lands **+55 ms** after the request, all
+  ports are gone by **+380 ms**, and the new set is up at **+980 ms**.
+- **Read the reply promptly, and never block across the disconnect.** The device
+  sends it 250 ms before detaching, but un-read buffered data is discarded when
+  the port goes away - a host that issues a blocking read spanning the detach
+  gets an error (`Errno 6, Device not configured` on macOS) instead of the
+  confirmation it already had sitting in the buffer. 250 ms is roughly 4x the
+  measured reply latency, so a host that reads continuously is unaffected.
+- The setting is **not** persistent. A reset, a power cycle or a replug comes
+  back with the pass-through off.
+- On a host that caches configuration descriptors per VID/PID/serial - Windows
+  does, macOS and Linux do not - the second enumeration may be served from the
+  cache rather than re-read. This has not been tested on Windows; see
+  `lib/usb_cdc/README.md`.
+
+### `LINESTATE` - what the host does with DTR/RTS
+
+No args. Reports four hex fields - `<cur0> <seen0> <cur1> <seen1>` - the last
+`SET_CONTROL_LINE_STATE` value seen on each CDC instance and every value ever
+seen on it OR'd together. Bit 0 is DTR, bit 1 RTS. The device acts on neither
+beyond the `!READY` banner below.
+
+Read the `seen` fields, not the current ones: a host that raises DTR on open and
+drops it on close leaves nothing behind in the current value. Measured this way,
+both Chrome's Web Serial and pyserial raise DTR *and* RTS on open and clear both
+on close.
+
+- Response: `<tag> OK <cur0> <seen0> <cur1> <seen1>`.
+
 ### `PING` - connectivity check
 
 No args. Lets a host (e.g. the web app on connect) confirm it's actually
@@ -294,6 +348,22 @@ the same stream. Currently only the button-triggered channel scan
 
 One per channel, in channel order, as the scan sweeps all 10 - same
 payload shape as a `MEAS` command's `OK` response, just unsolicited.
+
+
+```
+!READY config <channels>
+```
+
+Sent once each time a host opens this port - the device sees DTR rise. It exists
+so a host can tell this port from the `prog` port **without writing to either**,
+which matters because `prog` is a transparent bridge to the UART bus shared by
+all ten tags: probing it to find out what it is delivers those bytes to every
+beacon. `prog` never sends this, or anything else of its own.
+
+Arrives about 55 ms after the port is opened. It is an optimisation, not a
+handshake: a host that does not raise DTR never sees it, so a client that depends
+on identifying the port should fall back to `PING`. Only this port announces -
+a banner on `prog` would corrupt the byte stream it exists to carry.
 
 
 ```

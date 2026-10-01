@@ -38,13 +38,15 @@ Sting Charger is a 10-channel battery charger/monitor controller:
   (`EN0`..`EN9`) intended to gate charging on a separate board.
 * A USB-C connector (J1) wired to the MCU's native USB pins for power, ISP
   flashing (see "Flashing" below), and a USB-CDC (virtual COM port) driver
-  (`lib/usb_cdc/`) exposing two virtual COM ports: one, named `config`, carries a
-  request/response host command protocol (measure/enable/charge/monitor a
-  channel, plus the channel-scan results) - see "Host command protocol"
-  below - the other, named `prog`, is a transparent byte-for-byte bridge to USART3/P3 (so
-  a host can talk to whatever's on the program connector over USB instead
-  of needing its own UART adapter) - see `lib/usb_cdc/README.md` and
-  "UART <-> USB bridge" below.
+  (`lib/usb_cdc/`) exposing up to two virtual COM ports: one, named `config`,
+  carries a request/response host command protocol (measure/enable/charge/monitor
+  a channel, plus the channel-scan results) - see "Host command protocol"
+  below - the other, named `prog`, is a transparent byte-for-byte bridge to
+  USART3/P3 (so a host can talk to whatever's on the program connector over USB
+  instead of needing its own UART adapter). `prog` is **off by default** and
+  switched on with the `PROG` command over `config`, so a host normally sees one
+  unambiguous port - see `lib/usb_cdc/README.md` and "UART <-> USB bridge"
+  below.
 
 ### Needs re-measuring: empty channels, the drain and presence
 
@@ -127,11 +129,11 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
   the rest of this firmware; there's no background timer to make it
   non-blocking, so nothing else (status LEDs, USB-CDC RX, the UART bridge,
   a second button press) is serviced mid-scan.
-* **USB-CDC.** `lib/usb_cdc/` (see its README) implements two virtual COM
-  ports over J1's native USB pins (one composite device, two CDC-ACM
-  functions), both now wired into `main.c` - see "Channel scan" and "UART
-  <-> USB bridge". Still hasn't been run on real hardware or against a host
-  CDC-ACM driver.
+* **USB-CDC.** `lib/usb_cdc/` (see its README) implements up to two virtual
+  COM ports over J1's native USB pins (one composite device, two CDC-ACM
+  functions), both wired into `main.c` - see "Channel scan" and "UART <-> USB
+  bridge". Only the first is enumerated unless the `PROG` command asks for the
+  second.
 * **SW2** (near the USB D+/D- lines, pulled up through R7) does not appear
   to connect to any MCU GPIO on the schematic; its purpose is unclear and
   it is not used by this firmware.
@@ -148,7 +150,7 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
 | PA5, PA6 | - | Unused |
 | PA7 | `LED.DATA` | WS2812 chain (SPI1 MOSI + DMA) |
 | PB0 | `DEBUG.TX` | Debug `PRINT()` output (USART4 TX, `debug` env only), TX-only, broken out to 2-pin debug header P4 (`DEBUG.TX`/GND) |
-| PB3 | `UART.Rx` (USART3 TX) | To program connector P3; bridged to USB, see "UART <-> USB bridge" |
+| PB3 | `UART.Rx` (USART3 TX) | To program connector P3; bridged to USB, see "UART <-> USB bridge". `AF_PP` only while the bridge is on, weak pull-up otherwise |
 | PB4 | `UART.Tx` (USART3 RX) | To program connector P3, pulled up (`IPU`); bridged to USB, see "UART <-> USB bridge" |
 | PB5..PB12, PC14, PC15 | `EN0`..`EN9` | Per-channel enable, to program connector P3 |
 | PC0 | `PRG.CONNECT` | Program connector presence detect, active low |
@@ -305,6 +307,16 @@ carries no protocol of its own, so a host can talk to whatever's on the
 other end of P3 (e.g. a device being programmed) over USB instead of
 needing a separate UART adapter wired to P3 directly.
 
+This port is **optional and off after every reset**: `PROG ON` on the `config`
+port adds it and `PROG OFF` removes it (see `PROTOCOL.md`). The point is that a
+host looking for the charger then has one port to choose from rather than two
+that look alike, which was a standing source of confusion for the web UI's port
+picker. Switching it re-enumerates the whole device, so every port - the `config`
+port included - drops and returns; `USB_CDC_SetActiveInstances()` in
+`lib/usb_cdc/README.md` explains why that is unavoidable. While the bridge is
+off, USART3 keeps listening but `Uart_Bridge_Service()` discards what it hears,
+so switching on does not deliver a backlog.
+
 - **UART -> USB**: `USART3_IRQHandler()` (an RXNE interrupt) copies each
   received byte into a 256-byte ring (`uart_rx_buf`); `Uart_Bridge_Service()`
   (called every main-loop iteration, alongside `USB_CDC_Poll()`) drains up
@@ -329,6 +341,48 @@ of `USART3_Init()` configured *both* `PB3` (TX) and `PB4` (RX) as
 `GPIO_Mode_AF_PP` (push-pull output), which is correct for TX but not RX -
 harmless while nothing used USART3's RX path, but would have prevented
 receiving anything at all now that this bridge depends on it.
+
+#### PB3's idle state, and what is worth measuring
+
+`PB3` (USART3 TX, the `UART.Rx` net) is `AF_PP` only while the bridge is on;
+with it off, `Uart_Tx_Pin_Drive()` leaves the pin as a weak pull-up instead.
+The reason is what the net reaches. On the beacon panel `UART.Rx` is **one bus
+shared by all ten tags**, landing on ten IN100 `MGPIO4` (UART RX) pins in
+parallel, and each of those chips takes its `VCC` from its own cell - so those
+rails sit at **1.1-2.7 V**, below this board's VDD rather than at it.
+
+That leaves three options and no free one:
+
+- **Push-pull all the time** (what this firmware did before the `PROG` command)
+  holds ten input pins 0.6-2.2 V above their own supplies, forward-biasing each
+  chip's upper input clamp with nothing in series to limit it.
+- **High-impedance** hands ten CMOS inputs an undefined level - the same mistake
+  `PB4`'s pull-up exists to avoid, but on the far side of the connector, where a
+  floating UART RX on a powered IN100 can oscillate and draw current out of the
+  cell this board is trying to charge.
+- **A pull-up** keeps the defined idle-high level while capping the worst case at
+  roughly (VDD - Vcell) / 40 kOhm, tens of microamps for the whole bus. It also
+  puts `PB3` in the same bounded regime `PB4` has always been in.
+
+The third is what is implemented, as the choice least likely to be wrong.
+**None of it has been measured.** The board this was written on has no 16-way
+connector fitted for the `DO NOT USE` tail, so `PB3` goes nowhere on it and the
+question could not be settled either way. Two things to check on a board that
+does have one, in order of how cheaply they close:
+
+1. **Is there series resistance per tag** between the connector's `UART.Rx`
+   contact and each `MGPIO4` pin? If the panel already limits the current, the
+   whole concern is moot and `PB3` can go back to plain `AF_PP`.
+2. **Does driving `PB3` inject into the cells?** This needs no probing of the
+   flex, because `MEAS` already reports every rail. With the tail plugged in and
+   every channel disabled, read a channel, switch `PB3` between its driven and
+   pull-up states, and read it again. Injection at the push-pull end would be
+   hundreds of microamps into a 150 uAh cell - several C, so unmissable if real.
+   Use an empty slot as the control: it must not move in either state.
+
+Worth measuring rather than arguing about, because an injected charge current
+looks exactly like charging working slightly better than it does, which is the
+kind of artefact a shared net on this board has produced before.
 
 ## Building
 

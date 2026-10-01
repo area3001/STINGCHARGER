@@ -2,6 +2,11 @@
 
 #include <string.h>
 
+/* Declared (not included) for the same reason usbfs_device.c declares
+ * Delay_Us(): so this library doesn't need the consuming project's debug.h on
+ * its include path. Used only by USB_CDC_SetActiveInstances(). */
+extern void Delay_Ms(uint32_t n);
+
 #define USB_CDC_PACK_SIZE DEF_USBD_DATA_SIZE /* 64 */
 
 /* Physical endpoint layout for each CDC instance - see usb_cdc.h's doc
@@ -57,6 +62,15 @@ typedef struct
     volatile uint8_t tx_zlp_pending; /* last chunk sent was a full packet - needs a trailing ZLP */
 
     uint8_t line_coding[7];
+    /* Last SET_CONTROL_LINE_STATE wValue from the host (bit 0 = DTR, bit 1 =
+     * RTS), and every value ever seen OR'd together. The sticky one exists
+     * because a host that asserts DTR on open and clears it on close leaves no
+     * trace in the current value - see USB_CDC_LineStateSeen(). */
+    uint16_t line_state;
+    uint16_t line_state_seen;
+    /* Set when DTR goes 0 -> 1, i.e. a host just opened this port; cleared by
+     * USB_CDC_TakeDtrRise(). */
+    uint8_t dtr_rose;
 } usb_cdc_port_t;
 
 static usb_cdc_port_t usb_cdc_ports[USB_CDC_NUM_INSTANCES] = {
@@ -68,6 +82,45 @@ static usb_cdc_port_t usb_cdc_ports[USB_CDC_NUM_INSTANCES] = {
  * OUT data-stage completion (USB_CDC_OnEp0Out()). */
 static uint8_t line_coding_target = USB_CDC_NUM_INSTANCES;
 
+/* How many instances are currently on the bus - see
+ * USB_CDC_SetActiveInstances(). Everything that walks the instances, here and
+ * in usbfs_device.c, stops at this rather than at USB_CDC_NUM_INSTANCES, so
+ * an inactive instance's endpoints are never enabled and writes to it are
+ * silently dropped instead of queueing bytes no host will ever collect. */
+static uint8_t usb_cdc_active = USB_CDC_DEFAULT_INSTANCES;
+
+uint8_t USB_CDC_ActiveInstances(void)
+{
+    return usb_cdc_active;
+}
+
+uint16_t USB_CDC_LineState(uint8_t instance)
+{
+    return (instance < USB_CDC_NUM_INSTANCES) ? usb_cdc_ports[instance].line_state : 0;
+}
+
+uint16_t USB_CDC_LineStateSeen(uint8_t instance)
+{
+    return (instance < USB_CDC_NUM_INSTANCES) ? usb_cdc_ports[instance].line_state_seen : 0;
+}
+
+uint8_t USB_CDC_TakeDtrRise(uint8_t instance)
+{
+    uint8_t rose;
+
+    if (instance >= USB_CDC_NUM_INSTANCES)
+    {
+        return 0;
+    }
+
+    NVIC_DisableIRQ(USBFS_IRQn);
+    rose = usb_cdc_ports[instance].dtr_rose;
+    usb_cdc_ports[instance].dtr_rose = 0;
+    NVIC_EnableIRQ(USBFS_IRQn);
+
+    return rose;
+}
+
 void USB_CDC_OnBusReset(void)
 {
     for (uint8_t i = 0; i < USB_CDC_NUM_INSTANCES; i++)
@@ -78,6 +131,21 @@ void USB_CDC_OnBusReset(void)
         port->tx_head = port->tx_tail = port->tx_count = 0;
         port->tx_busy = 0;
         port->tx_zlp_pending = 0;
+
+        /* The host has not told us anything about the control lines yet, so
+         * DTR is deasserted by definition until it does.
+         *
+         * This is not housekeeping - it is what makes USB_CDC_TakeDtrRise()
+         * work across a re-enumeration. A host that is holding DTR when the
+         * device leaves the bus (which is every host, when the device
+         * re-enumerates itself - see USB_CDC_SetActiveInstances()) never gets
+         * to deassert it, so without this the stale 1 would swallow the edge
+         * from the host's next open and no port would ever announce itself
+         * again. line_state_seen is deliberately NOT cleared: it accumulates
+         * across resets by design, because its whole purpose is to answer
+         * "has this host ever raised DTR" after the fact. */
+        port->line_state = 0;
+        port->dtr_rose = 0;
     }
 }
 
@@ -101,7 +169,7 @@ uint8_t USB_CDC_ClassControl(void)
      * interface via wIndex. */
     uint8_t instance = Usb_Cdc_Port_For_Comm_Itf((uint8_t)USBFS_SetupReqIndex);
 
-    if (instance >= USB_CDC_NUM_INSTANCES)
+    if (instance >= usb_cdc_active)
     {
         return 0xFF;
     }
@@ -117,6 +185,14 @@ uint8_t USB_CDC_ClassControl(void)
             return 0;
 
         case CDC_SET_LINE_CTLSTE:
+            if ((USBFS_SetupReqValue & 0x0001) && !(usb_cdc_ports[instance].line_state & 0x0001))
+            {
+                usb_cdc_ports[instance].dtr_rose = 1;
+            }
+            usb_cdc_ports[instance].line_state = USBFS_SetupReqValue;
+            usb_cdc_ports[instance].line_state_seen |= USBFS_SetupReqValue;
+            return 0;
+
         case CDC_SEND_BREAK:
             return 0;
 
@@ -178,7 +254,38 @@ void USB_CDC_Init(void)
 {
     USB_CDC_OnBusReset();
 
+    /* Before the pull-up below lets the host start reading descriptors. */
+    USB_CDC_Desc_SetInstances(usb_cdc_active);
+
     USBFS_RCC_Init();
+    USBFS_Device_Init(ENABLE, PWR_VDD_SupplyVoltage());
+}
+
+void USB_CDC_SetActiveInstances(uint8_t instances)
+{
+    if (instances < 1)
+    {
+        instances = 1;
+    }
+    if (instances > USB_CDC_NUM_INSTANCES)
+    {
+        instances = USB_CDC_NUM_INSTANCES;
+    }
+    if (instances == usb_cdc_active)
+    {
+        return;
+    }
+
+    /* Off the bus: drops the pull-up and clears USBFS_DevConfig, so nothing
+     * here or in the caller mistakes the gap for a configured host. */
+    USBFS_Device_Init(DISABLE, PWR_VDD_SupplyVoltage());
+
+    usb_cdc_active = instances;
+    USB_CDC_Desc_SetInstances(instances);
+    USB_CDC_OnBusReset(); /* drop whatever was mid-flight on the old connection */
+
+    Delay_Ms(USB_CDC_REATTACH_MS);
+
     USBFS_Device_Init(ENABLE, PWR_VDD_SupplyVoltage());
 }
 
@@ -192,6 +299,11 @@ uint16_t USB_CDC_Write(uint8_t instance, const uint8_t *buf, uint16_t len)
 {
     usb_cdc_port_t *port = &usb_cdc_ports[instance];
     uint16_t n = 0;
+
+    if (instance >= usb_cdc_active)
+    {
+        return 0; /* no such port on the bus right now - drop, don't queue */
+    }
 
     NVIC_DisableIRQ(USBFS_IRQn);
     while (n < len && port->tx_count < USB_CDC_TX_BUF_LEN)
@@ -252,7 +364,7 @@ void USB_CDC_Poll(void)
         return;
     }
 
-    for (uint8_t i = 0; i < USB_CDC_NUM_INSTANCES; i++)
+    for (uint8_t i = 0; i < usb_cdc_active; i++)
     {
         Usb_Cdc_Port_Poll(i);
     }
@@ -263,6 +375,11 @@ uint16_t USB_CDC_Read(uint8_t instance, uint8_t *buf, uint16_t len)
     usb_cdc_port_t *port = &usb_cdc_ports[instance];
     uint8_t ep = usb_cdc_port_cfg[instance].data_ep;
     uint16_t n = 0;
+
+    if (instance >= usb_cdc_active)
+    {
+        return 0;
+    }
 
     while (n < len && port->rx_count > 0)
     {
@@ -285,5 +402,5 @@ uint16_t USB_CDC_Read(uint8_t instance, uint8_t *buf, uint16_t len)
 
 uint16_t USB_CDC_Available(uint8_t instance)
 {
-    return usb_cdc_ports[instance].rx_count;
+    return (instance < usb_cdc_active) ? usb_cdc_ports[instance].rx_count : 0;
 }

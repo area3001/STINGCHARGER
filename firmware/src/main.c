@@ -40,7 +40,8 @@
  *     of per-channel measurement/enable/charge/monitor, plus the
  *     button-triggered channel scan's output, now sent as unsolicited
  *     "!..." events on the same port; USB_CDC_UART_BRIDGE_PORT is a
- *     transparent bridge to the program connector's UART.
+ *     transparent bridge to the program connector's UART, off by default and
+ *     switched on with the PROG command (see Protocol_Cmd_Prog()).
  *
  * Pressing the user button (SW1/PA4, debounced EXTI4 interrupt) triggers a
  * one-shot scan of all 10 battery channels: for each channel in turn, the
@@ -132,7 +133,15 @@
  * The host sees them by their interface strings, "config" and "prog" - see
  * lib/usb_cdc/usb_cdc_desc.c, which has to follow if these are swapped. */
 #define USB_CDC_REPORT_PORT      (0) /* "config" */
-#define USB_CDC_UART_BRIDGE_PORT (1) /* "prog" */
+#define USB_CDC_UART_BRIDGE_PORT (1) /* "prog" - only present while PROG is ON, see Protocol_Cmd_Prog() */
+
+/* How long after the PROG reply is queued the re-enumeration happens. The
+ * host's own port disappears with every other one (see
+ * USB_CDC_SetActiveInstances()), so the OK line has to be not just sent but
+ * read before that; a few main-loop passes of USB_CDC_Poll() are needed to
+ * push it out at all. Generous rather than tight - this runs at most once per
+ * session, and losing the confirmation makes the command look broken. */
+#define PROG_SWITCH_DELAY_MS (250)
 
 /* Per-channel voltage scan (triggered by the user button - see
  * Scan_Channel()): settle time after clearing/making a CH446Q crosspoint,
@@ -388,6 +397,14 @@ static volatile uint8_t g_scan_requested = 0;
  * showing. Reset to VU_METER_DISPLAY_S*1000 every time Run_Channel_Scan()
  * finishes. */
 static uint32_t vu_meter_off_in_ms = 0;
+
+/* Deferred PROG switch: the CDC instance count to re-enumerate with, and the
+ * milliseconds left before doing it - counted down by MAIN_LOOP_PERIOD_MS per
+ * main-loop iteration, same as vu_meter_off_in_ms above. 0 means nothing
+ * pending. Deferred rather than done inside the command because it takes the
+ * commanding port down with it - see PROG_SWITCH_DELAY_MS. */
+static uint8_t prog_switch_to = 0;
+static uint32_t prog_switch_in_ms = 0;
 
 /* -----------------------------------------------------------------------
  * WS2812 LED driver (SPI1 + DMA, PA7)
@@ -989,6 +1006,39 @@ static uint8_t Chg_Connected(void)
 static volatile uint8_t uart_rx_buf[UART_RX_BUF_LEN];
 static volatile uint16_t uart_rx_head, uart_rx_tail, uart_rx_count;
 
+/* PB3's drive state: push-pull USART output while the bridge is on, a weak
+ * pull-up to VDD while it is off.
+ *
+ * Not high-impedance, and not push-pull all the time either, because of what
+ * is on the far side. PB3 is the `UART.Rx` net, which on the beacon panel is
+ * ONE BUS SHARED BY ALL TEN TAGS - it reaches ten IN100 `MGPIO4` (UART RX)
+ * input pins in parallel, and each of those chips is powered from its own
+ * cell, so their VCC rails sit at 1.1-2.7 V rather than at this board's VDD.
+ *
+ * - Push-pull at VDD therefore sits 0.6-2.2 V above ten chips' rails, forward
+ *   biasing each one's upper input clamp with nothing to limit the current.
+ * - Floating hands ten CMOS inputs an undefined level, which is the same
+ *   mistake PB4 below exists to avoid, except on the far side of the
+ *   connector: a floating UART RX on a powered IN100 can oscillate and draw
+ *   current out of the cell this board is trying to charge.
+ *
+ * A pull-up is the compromise: a defined idle-high level, but through the
+ * GPIO's own ~30-50 kOhm, so the worst case is tens of microamps for the whole
+ * bus rather than milliamps. That also puts PB3 in the same bounded regime
+ * PB4's pull-up has always been in. See ../README.md's "UART <-> USB bridge"
+ * for what is worth measuring once a board has the 16-way connector fitted -
+ * this has NOT been measured, because the board it was written on has no
+ * connector for that tail. */
+static void Uart_Tx_Pin_Drive(uint8_t driven)
+{
+    GPIO_InitTypeDef GPIO_InitStructure = {0};
+
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_3;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_InitStructure.GPIO_Mode = driven ? GPIO_Mode_AF_PP : GPIO_Mode_IPU;
+    GPIO_Init(GPIOB, &GPIO_InitStructure);
+}
+
 static void USART3_Init(uint32_t baudrate)
 {
     GPIO_InitTypeDef GPIO_InitStructure = {0};
@@ -997,11 +1047,9 @@ static void USART3_Init(uint32_t baudrate)
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_USART3, ENABLE);
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB, ENABLE);
 
-    /* PB3 (UART.Rx net -> USART3 TX): driven by the MCU */
-    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_3;
-    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
-    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_AF_PP;
-    GPIO_Init(GPIOB, &GPIO_InitStructure);
+    /* PB3 (UART.Rx net -> USART3 TX): only actually driven while the bridge
+     * is on - see Uart_Tx_Pin_Drive(). */
+    Uart_Tx_Pin_Drive(0);
 
     /* PB4 (UART.Tx net -> USART3 RX): sensed by the MCU, pulled up so an
      * unconnected/floating program connector idles high (UART idle state)
@@ -1026,11 +1074,25 @@ static void USART3_Init(uint32_t baudrate)
 /* Drains USART3's RX ring (filled by USART3_IRQHandler()) into
  * USB_CDC_UART_BRIDGE_PORT, and USB_CDC_UART_BRIDGE_PORT's RX into USART3 -
  * a transparent byte-for-byte bridge, no protocol of its own. Call every
- * main-loop iteration, same as USB_CDC_Poll(). */
+ * main-loop iteration, same as USB_CDC_Poll().
+ *
+ * Does nothing but empty the UART's receive ring while the bridge port is
+ * switched off (PROG OFF, the default - see Protocol_Cmd_Prog()): the UART
+ * keeps listening either way, and anything it hears with no port to carry it
+ * to is discarded rather than left to go stale and arrive as a burst of
+ * history the moment someone switches the bridge on. */
 static void Uart_Bridge_Service(void)
 {
     uint8_t chunk[UART_BRIDGE_CHUNK];
     uint16_t n = 0;
+
+    if (USB_CDC_ActiveInstances() <= USB_CDC_UART_BRIDGE_PORT)
+    {
+        NVIC_DisableIRQ(USART3_IRQn);
+        uart_rx_head = uart_rx_tail = uart_rx_count = 0;
+        NVIC_EnableIRQ(USART3_IRQn);
+        return;
+    }
 
     /* UART -> USB */
     NVIC_DisableIRQ(USART3_IRQn);
@@ -1568,6 +1630,81 @@ static void Protocol_Cmd_Monitor(const char *tag, char *cursor)
     Protocol_Send(tag, "OK", "%u %u", (unsigned)channel, (unsigned)state);
 }
 
+/* PROG [ON|OFF]: with no argument, reports whether the UART pass-through port
+ * is present; otherwise adds or removes it.
+ *
+ * The pass-through (USB_CDC_UART_BRIDGE_PORT, "prog") is a transparent bridge
+ * to the program connector's UART, for flashing beacons through the flex.
+ * It is off by default because a host that only wants to talk to the charger
+ * then sees exactly one serial port instead of having to guess which of two is
+ * the one that answers - the web UI's port chooser being the case in point.
+ *
+ * A USB device's interface count is fixed for the life of a connection, so
+ * adding or removing a port means leaving the bus and coming back: EVERY port
+ * on this device disappears and returns, including this one. A host holding
+ * the config port open (a terminal, or the web UI's WebSerial handle) loses it
+ * and has to reconnect. The reply therefore goes out first and the switch
+ * happens PROG_SWITCH_DELAY_MS later, from the main loop. */
+static void Protocol_Cmd_Prog(const char *tag, char *cursor)
+{
+    char *arg = Protocol_Next_Token(&cursor);
+    uint8_t active = USB_CDC_ActiveInstances();
+    uint8_t want;
+
+    if (arg == NULL)
+    {
+        Protocol_Send(tag, "OK", "%s", (active > USB_CDC_UART_BRIDGE_PORT) ? "ON" : "OFF");
+        return;
+    }
+
+    if (strcmp(arg, "ON") == 0)
+    {
+        want = USB_CDC_UART_BRIDGE_PORT + 1;
+    }
+    else if (strcmp(arg, "OFF") == 0)
+    {
+        want = USB_CDC_UART_BRIDGE_PORT;
+    }
+    else
+    {
+        Protocol_Send(tag, "ERR", "ARG expected ON or OFF");
+        return;
+    }
+
+    if (want == active)
+    {
+        Protocol_Send(tag, "OK", "%s unchanged", (want > USB_CDC_UART_BRIDGE_PORT) ? "ON" : "OFF");
+        return;
+    }
+
+    Protocol_Send(tag, "OK", "%s, USB reconnecting", (want > USB_CDC_UART_BRIDGE_PORT) ? "ON" : "OFF");
+    prog_switch_to = want;
+    prog_switch_in_ms = PROG_SWITCH_DELAY_MS;
+}
+
+/* LINESTATE: what the host has done with DTR/RTS on each CDC port.
+ *
+ * Reports, per instance, the last SET_CONTROL_LINE_STATE wValue and every value
+ * ever seen OR'd together (bit 0 DTR, bit 1 RTS), as four hex fields:
+ * "<cur0> <seen0> <cur1> <seen1>". The driver acts on none of it.
+ *
+ * It is here to answer one question by measurement: does a given host assert
+ * DTR when it opens a port? If it does, a port can announce itself the moment
+ * it is opened, which would let a host tell this device's two CDC functions
+ * apart without writing to either - the program port being a bridge to the UART
+ * bus shared by all ten tags, writing to it to find out what it is is exactly
+ * what one wants to avoid. Read the "seen" fields rather than the current ones:
+ * a host that raises DTR on open and drops it on close leaves nothing behind in
+ * the current value. */
+static void Protocol_Cmd_Linestate(const char *tag, char *cursor)
+{
+    (void)cursor;
+
+    Protocol_Send(tag, "OK", "%04X %04X %04X %04X", (unsigned)USB_CDC_LineState(0),
+                  (unsigned)USB_CDC_LineStateSeen(0), (unsigned)USB_CDC_LineState(1),
+                  (unsigned)USB_CDC_LineStateSeen(1));
+}
+
 static void Protocol_Cmd_Ping(const char *tag, char *cursor)
 {
     (void)cursor;
@@ -1622,6 +1759,14 @@ static void Protocol_Dispatch(const char *tag, char *cursor)
     {
         Protocol_Cmd_Vddcal(tag, cursor);
     }
+    else if (strcmp(cmd, "LINESTATE") == 0)
+    {
+        Protocol_Cmd_Linestate(tag, cursor);
+    }
+    else if (strcmp(cmd, "PROG") == 0)
+    {
+        Protocol_Cmd_Prog(tag, cursor);
+    }
     else if (strcmp(cmd, "PING") == 0)
     {
         Protocol_Cmd_Ping(tag, cursor);
@@ -1660,6 +1805,21 @@ static void Protocol_Process_Line(char *line)
 static void Protocol_Service(void)
 {
     uint8_t byte;
+
+    /* Announce ourselves the moment a host opens this port, so it can tell this
+     * port from the program port without writing anything to either. That
+     * matters because the program port is a transparent bridge to the UART bus
+     * shared by all ten tags: probing it to find out what it is would deliver
+     * those bytes to every beacon. Only this port announces - a banner on the
+     * bridge would corrupt the byte stream it exists to carry.
+     *
+     * Hosts that do not raise DTR never trigger this, so a client cannot rely on
+     * the banner alone; it is an optimisation, not a handshake. Chrome's Web
+     * Serial and pyserial both raise it - measured, see LINESTATE. */
+    if (USB_CDC_TakeDtrRise(USB_CDC_REPORT_PORT))
+    {
+        Protocol_Send_Event("READY config %u", (unsigned)NUM_CHANNELS);
+    }
 
     while (USB_CDC_Read(USB_CDC_REPORT_PORT, &byte, 1) == 1)
     {
@@ -2035,6 +2195,21 @@ int main(void)
             Delay_Ms(BUTTON_DEBOUNCE_MS);
             EXTI_ClearITPendingBit(BUTTON_EXTI_LINE);
             NVIC_EnableIRQ(BUTTON_EXTI_IRQ);
+        }
+
+        /* After the PROG reply has had PROG_SWITCH_DELAY_MS of USB_CDC_Poll()
+         * above to actually reach the host - the switch takes that host's port
+         * down with it. Blocks for USB_CDC_REATTACH_MS. */
+        if (prog_switch_in_ms > 0)
+        {
+            prog_switch_in_ms = (prog_switch_in_ms > MAIN_LOOP_PERIOD_MS) ? (prog_switch_in_ms - MAIN_LOOP_PERIOD_MS) : 0;
+            if (prog_switch_in_ms == 0)
+            {
+                uint8_t bridge_on = (prog_switch_to > USB_CDC_UART_BRIDGE_PORT);
+
+                Uart_Tx_Pin_Drive(bridge_on);
+                USB_CDC_SetActiveInstances(prog_switch_to);
+            }
         }
 
         if (vu_meter_off_in_ms > 0)

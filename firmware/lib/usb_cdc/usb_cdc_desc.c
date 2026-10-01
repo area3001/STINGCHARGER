@@ -8,7 +8,12 @@
  * usb_cdc.h's usb_cdc_port_cfg[] for which physical endpoint numbers each
  * instance uses, and ./README.md's "Endpoint layout"). Adapted from
  * jobitjoseph's CH32X035_USBSerial single-CDC descriptor layout, extended
- * to multiple CDC functions with the strings customized for this project. */
+ * to multiple CDC functions with the strings customized for this project.
+ *
+ * How many of those functions are actually offered to the host is a runtime
+ * choice, not a compile-time one: USB_CDC_Desc_SetInstances() shortens the
+ * configuration descriptor to hide the trailing ones. See
+ * USB_CDC_SetActiveInstances() in usb_cdc.c. */
 
 /* Device Descriptor */
 const uint8_t MyDevDescr[] = {
@@ -28,15 +33,18 @@ const uint8_t MyDevDescr[] = {
     0x01,                                               // bNumConfigurations
 };
 
-/* Configuration Descriptor: 1 config, 2 CDC-ACM functions (IAD + CDC Comm +
- * CDC Data each), 4 interfaces, 6 endpoints total.
+/* Configuration Descriptor: 1 config, up to 2 CDC-ACM functions (IAD + CDC
+ * Comm + CDC Data each), 4 interfaces, 6 endpoints total as written here -
+ * wTotalLength and bNumInterfaces below are the two-instance values, and are
+ * patched down to the one-instance ones (0x4B, 2) whenever only the first
+ * instance is active.
  *
  * Instance 0 (interfaces 0-1): notification on EP1 IN (0x81), data on EP2
  * (OUT 0x02 / IN 0x82) - unchanged from the single-instance layout.
  * Instance 1 (interfaces 2-3): notification on EP3 IN (0x83), data on EP5
  * (OUT 0x05 / IN 0x85).
  */
-const uint8_t MyCfgDescr[] = {
+uint8_t MyCfgDescr[] = {
     /* Configuration descriptor */
     0x09, 0x02, 0x8D, 0x00, 0x04, 0x01, 0x00, 0x80, 0x32,
 
@@ -92,6 +100,20 @@ const uint8_t MyCfgDescr[] = {
     /* Endpoint 5: bulk IN (device -> host) - same endpoint number, opposite direction */
     0x07, 0x05, 0x85, 0x02, (uint8_t)DEF_USBD_DATA_SIZE, (uint8_t)(DEF_USBD_DATA_SIZE >> 8), 0x00,
 };
+
+_Static_assert(sizeof(MyCfgDescr) ==
+                   USB_CDC_CFG_DESC_HEAD_LEN + USB_CDC_NUM_INSTANCES * USB_CDC_CFG_DESC_INST_LEN,
+               "MyCfgDescr is not HEAD_LEN + NUM_INSTANCES * INST_LEN bytes - "
+               "USB_CDC_Desc_SetInstances() patches wTotalLength from those two constants");
+
+void USB_CDC_Desc_SetInstances(uint8_t instances)
+{
+    uint16_t total = (uint16_t)(USB_CDC_CFG_DESC_HEAD_LEN + instances * USB_CDC_CFG_DESC_INST_LEN);
+
+    MyCfgDescr[2] = (uint8_t)total;        /* wTotalLength, low byte */
+    MyCfgDescr[3] = (uint8_t)(total >> 8); /* wTotalLength, high byte */
+    MyCfgDescr[4] = (uint8_t)(instances * USB_CDC_CFG_DESC_ITF_PER_INST); /* bNumInterfaces */
+}
 
 /* Language Descriptor: US English */
 const uint8_t MyLangDescr[] = {0x04, 0x03, 0x09, 0x04};

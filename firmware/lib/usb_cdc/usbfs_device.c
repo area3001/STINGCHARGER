@@ -120,7 +120,15 @@ static void USBFS_Device_Endp_Init(void)
     USBFSD->UEP0_CTRL_H = USBFS_UEP_R_RES_ACK | USBFS_UEP_T_RES_NAK;
     USBFSD->UEP0_TX_LEN = 0;
 
-    for (uint8_t i = 0; i < USB_CDC_NUM_INSTANCES; i++)
+    /* Cleared rather than left alone, because the enable bits below are OR'd
+     * in: after USB_CDC_SetActiveInstances() has dropped an instance, its
+     * endpoints must actually stop existing, or the hardware would go on
+     * ACKing OUT tokens for a port that is no longer in any descriptor. */
+    USBFSD->UEP4_1_MOD = 0;
+    USBFSD->UEP2_3_MOD = 0;
+    USBFSD->UEP567_MOD = 0;
+
+    for (uint8_t i = 0; i < USB_CDC_ActiveInstances(); i++)
     {
         const usb_cdc_port_cfg_t *port = &usb_cdc_port_cfg[i];
 
@@ -193,6 +201,13 @@ void USBFS_Device_Init(FunctionalState sta, PWR_VDD VDD_Voltage)
         Delay_Us(10);
         USBFSD->BASE_CTRL = 0x00;
         NVIC_DisableIRQ(USBFS_IRQn);
+
+        /* The hardware only clears these on a bus reset, which cannot happen
+         * while the device is off the bus - so without this, USB_CDC_IsOpen()
+         * would keep reporting a configured host right through the detach. */
+        USBFS_DevConfig = 0;
+        USBFS_DevAddr = 0;
+        USBFSD->DEV_ADDR = 0;
     }
 }
 

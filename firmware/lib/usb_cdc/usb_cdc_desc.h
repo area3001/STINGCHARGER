@@ -33,6 +33,30 @@ extern "C" {
 #define DEF_USBD_INTF0_DESC_LEN  ((uint16_t)MyInterfInfo0[0])
 #define DEF_USBD_INTF1_DESC_LEN  ((uint16_t)MyInterfInfo1[0])
 
+/* How many independent CDC-ACM (virtual COM port) functions this composite
+ * USB device's descriptors describe - the compiled-in maximum. How many of
+ * them are actually offered to the host is a runtime choice between 1 and
+ * this: see USB_CDC_SetActiveInstances() in usb_cdc.h. Lives here rather
+ * than in usb_cdc.h because the descriptor table's own size depends on it
+ * (see the _Static_assert in usb_cdc_desc.c). */
+#define USB_CDC_NUM_INSTANCES 2
+
+/* How many are active out of a cold start. One: the second CDC is the UART
+ * pass-through to the program connector, which is of no use to a host that
+ * only wants to talk to the charger and only makes the port chooser
+ * ambiguous - so it is opt-in, per PROTOCOL.md's PROG command. */
+#define USB_CDC_DEFAULT_INSTANCES 1
+
+/* Configuration-descriptor geometry, for USB_CDC_Desc_SetInstances(): the
+ * fixed 9-byte configuration descriptor, followed by one 66-byte block per
+ * CDC-ACM function (IAD 8 + Communications interface 9 + the four CDC
+ * functional descriptors 19 + notification endpoint 7 + Data interface 9 +
+ * two data endpoints 14). Both are checked against sizeof(MyCfgDescr) by a
+ * _Static_assert in usb_cdc_desc.c. */
+#define USB_CDC_CFG_DESC_HEAD_LEN     9
+#define USB_CDC_CFG_DESC_INST_LEN     66
+#define USB_CDC_CFG_DESC_ITF_PER_INST 2 /* Communications + Data */
+
 /* String descriptor indices 4/5: one per CDC instance, shared by that
  * instance's Communications interface, Data interface, and IAD iFunction
  * (see usb_cdc_desc.c) - not among the standard 3 the generic USB device
@@ -48,13 +72,22 @@ extern "C" {
 #define USB_CDC_SERIAL_CHARS      (USB_CDC_SERIAL_PREFIX_LEN + USB_CDC_UID_HEX_CHARS)
 
 extern const uint8_t MyDevDescr[];
-extern const uint8_t MyCfgDescr[];
+extern uint8_t MyCfgDescr[]; /* not const: wTotalLength/bNumInterfaces are patched - see USB_CDC_Desc_SetInstances() */
 extern const uint8_t MyLangDescr[];
 extern const uint8_t MyManuInfo[];
 extern const uint8_t MyProdInfo[];
 extern const uint8_t MyInterfInfo0[];
 extern const uint8_t MyInterfInfo1[];
 extern uint8_t MySerNumInfo[2 + 2 * USB_CDC_SERIAL_CHARS]; /* filled in at Init() - see usb_cdc.c */
+
+/* Shortens (or restores) the configuration descriptor to expose only the
+ * first `instances` CDC-ACM functions, by patching its wTotalLength and
+ * bNumInterfaces. The host reads wTotalLength and then asks for exactly that
+ * many bytes, so the trailing instances' descriptors are simply never sent -
+ * no second copy of the table needed. Takes effect at the next enumeration,
+ * so it is only ever called while the device is off the bus (see
+ * USB_CDC_SetActiveInstances() in usb_cdc.c). */
+void USB_CDC_Desc_SetInstances(uint8_t instances);
 
 /* Fills in MySerNumInfo from the CH32X035's factory-programmed unique ID
  * (ESIG_UNIID1..3). Call once, before USBFS_Device_Init() enables the

@@ -33,7 +33,7 @@ analyzer or at least a serial terminal before relying on it.
 
 ## Multiple CDC instances
 
-This driver exposes `USB_CDC_NUM_INSTANCES` (`usb_cdc.h`, currently 2)
+This driver describes `USB_CDC_NUM_INSTANCES` (`usb_cdc_desc.h`, currently 2)
 independent CDC-ACM functions over the *same* USB connection - the host
 sees one composite device that enumerates as multiple virtual COM ports
 (e.g. `/dev/ttyACM0` + `/dev/ttyACM1`, or `COM3` + `COM4`), each with its
@@ -44,16 +44,80 @@ either can be idle while the other is in use.
 `USB_CDC_IsOpen()` reflects the whole device's enumeration/configuration
 state (`SET_CONFIGURATION`), which is the same for every instance - CDC-ACM
 doesn't have a per-function "configured" state, only per-function line
-coding/control-line state (and this driver doesn't track DTR at all - see
-below). It still takes an `instance` argument for API symmetry and to leave
+coding/control-line state. This driver records the control-line state per
+instance rather than acting on it: `USB_CDC_LineState()` and
+`USB_CDC_LineStateSeen()` expose the raw `SET_CONTROL_LINE_STATE` values, and
+`USB_CDC_TakeDtrRise()` reports each 0 -> 1 transition of DTR once, which is "a
+host has just opened this port". Measured rather than assumed: Chrome's Web
+Serial and pyserial both raise DTR and RTS on open and clear both on close, so
+the sticky `Seen` accessor exists because the current value is back to zero by
+the time anyone asks. The charger uses the rising edge to announce itself on its
+protocol port (`!READY` in `../PROTOCOL.md`), which is how a host tells the two
+ports apart without writing to either. It still takes an `instance` argument for API symmetry and to leave
 room for that later.
 
 Adding a third instance means: picking two free endpoint numbers (see
 "Endpoint layout"), adding a row to `usb_cdc_port_cfg[]` in `usb_cdc.c`,
 adding an IAD+2-interfaces+2-endpoints block to `MyCfgDescr` in
-`usb_cdc_desc.c` (recomputing `wTotalLength` and `bNumInterfaces`), and a
-new interface string. `USB_CDC_NUM_INSTANCES` and everything else in
-`usb_cdc.c`/`usbfs_device.c` is already written generically over that count.
+`usb_cdc_desc.c`, raising `USB_CDC_NUM_INSTANCES`, and adding a new interface
+string. `wTotalLength` and `bNumInterfaces` are computed rather than counted by
+hand - see below. Everything else in `usb_cdc.c`/`usbfs_device.c` is already
+written generically over that count.
+
+### How many are actually offered: `USB_CDC_SetActiveInstances()`
+
+`USB_CDC_NUM_INSTANCES` is the compiled-in *maximum*. How many of those
+functions the host is shown is a runtime choice between 1 and that, starting at
+`USB_CDC_DEFAULT_INSTANCES` (1) after every reset. The charger uses this to keep
+its UART pass-through port out of the way until someone asks for it - see
+`PROTOCOL.md`'s `PROG` command.
+
+A USB device's interface count is fixed for the lifetime of a connection: the
+host reads the configuration descriptor once, during enumeration, and never
+re-reads it. Changing the count therefore means re-enumerating, which
+`USB_CDC_SetActiveInstances()` does by dropping the pull-up
+(`USBFS_Device_Init(DISABLE, ...)`), waiting `USB_CDC_REATTACH_MS` (250 ms -
+hugely more than the spec's 2-2.5 us disconnect-detect window, because what has
+to happen here is the *host software stack* tearing the old device down), and
+coming back up. Three details make that work:
+
+- **The descriptor is shortened, not duplicated.** `MyCfgDescr` always holds
+  the full two-instance table; `USB_CDC_Desc_SetInstances()` patches its
+  `wTotalLength` and `bNumInterfaces`, and since the host asks for exactly
+  `wTotalLength` bytes, the trailing instances are simply never sent. That is
+  why `MyCfgDescr` is not `const`, and why the geometry constants
+  (`USB_CDC_CFG_DESC_HEAD_LEN` 9, `USB_CDC_CFG_DESC_INST_LEN` 66) exist, with a
+  `_Static_assert` tying them to `sizeof(MyCfgDescr)`.
+- **The dropped instance's endpoints have to stop existing.** The `UEPn_*_MOD`
+  enable bits are OR'd in, so `USBFS_Device_Endp_Init()` clears all three MOD
+  registers first; otherwise the hardware would go on ACKing OUT tokens for an
+  endpoint that is in no descriptor.
+- **`USBFS_DevConfig` is cleared on detach.** The hardware only clears it on a
+  bus reset, which cannot happen while the device is off the bus, so without
+  that `USB_CDC_IsOpen()` would report a configured host throughout the gap.
+
+Every port goes away and comes back, including whichever one the request
+arrived on, so a caller owes its host any reply *before* calling this - the
+charger defers the switch by 250 ms from its main loop for exactly that reason.
+
+Measured on macOS, going from two instances to one: the device is off the bus
+by +380 ms after the request (the switch itself fires at +250 ms) and the new
+configuration is enumerated at +980 ms. That is the pull-up actually being let
+go and the host seeing SE0 - a host falling back on its own timeout instead
+would take several seconds, which would mean `GPIO_Mode_IPU` on PC17 was holding
+D+ up through the detach and the GPIOs needed floating before `USB_IOEN` clears.
+It does not, on this host.
+
+**Untested on Windows.** Windows caches a device's configuration descriptor
+against its VID/PID/serial-number triple, and this device keeps the same triple
+across the change (the serial is the chip's unique ID). Presenting a different
+interface count under an unchanged triple is a known route to a stuck or
+`Code 10` device there until it is uninstalled from Device Manager. macOS and
+Linux re-read the descriptor and are unaffected; both were what this was
+developed against. If Windows needs fixing, the usual remedy is to vary the
+serial string with the mode, but note that also changes the port's identity on
+macOS (`/dev/cu.usbmodem<serial>`), so it is a deliberate trade rather than a
+free fix.
 
 ## Endpoint layout
 
