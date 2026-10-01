@@ -342,6 +342,9 @@ pio run
 
 ## Flashing
 
+Entering ISP from software does not work yet - see `BOOTSTAT`/`BOOTARM` in
+`PROTOCOL.md` - so the button sequence below is still the way in.
+
 The easiest way to flash Sting Charger is using the USB-C port and a tool like
 [wchisp](https://github.com/ch32-rs/wchisp). First, disconnect the USB cable. While holding
 `PC17`/`BOOT` low (this is J1's USB `D+` line - there is no dedicated boot button or test point

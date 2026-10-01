@@ -184,6 +184,37 @@ reconnects it to the charger if it's configured to charge (see
 < 4 OK 5 1
 ```
 
+### `BOOTSTAT` / `BOOTARM <0|1>` / `RESET` - the boot-section switch
+
+    >1 BOOTSTAT
+    1 OK now statr=00001000 boot_mode=0 boot_lock=0 boot_ava=1 boot_status=0
+
+The part can be told to start in its boot section - WCH's USB ISP bootloader -
+instead of the user program, which would remove the SW2/SW3 button sequence from
+a reflash. `FLASH->STATR` bit 14 is the switch, armed behind a key sequence and
+acted on by the next reset.
+
+**It does not work yet.** Arming it and resetting brings the board back in the
+user program every time. The reset itself is fine - the board does reboot - but
+the switch is not honoured. These three commands exist to find out why rather
+than to guess:
+
+| | |
+|---|---|
+| `BOOTSTAT` | read `FLASH->STATR` and decode the four boot bits |
+| `BOOTARM 0` | arm via the SDK's `SystemReset_StartMode()`, which re-locks flash |
+| `BOOTARM 1` | the same key sequence without re-locking, to test whether the re-lock clears the bit |
+| `RESET` | software reset with nothing armed |
+
+`BOOTARM` does **not** reset, so `BOOTSTAT` can be run in between: that separates
+"the bit does not stick" from "it sticks and the reset ignores it". If it sticks
+and a software `RESET` still comes back in the user program, the remaining
+explanation is that only a power-on reset honours it.
+
+`RESET` stops charging and flushes its reply before resetting, so the host sees
+an acknowledgement rather than the port vanishing unannounced. It is useful on its
+own as a remote reboot.
+
 ### `VREF` - read the internal reference
 
     >1 VREF

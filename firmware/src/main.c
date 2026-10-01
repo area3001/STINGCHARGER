@@ -69,6 +69,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <ch32x035_flash.h>
+
 #include "ch446q.h"
 #include "debug.h"
 #include "usb_cdc.h"
@@ -1322,6 +1324,99 @@ static void Protocol_Cmd_Vddcal(const char *tag, char *cursor)
                   (unsigned long)vref_cal_uv, (unsigned)Vdd_mV(counts));
 }
 
+/* -----------------------------------------------------------------------
+ * Boot-section switch
+ *
+ * The CH32X035 can be told to start in its boot section - WCH's USB ISP
+ * bootloader - instead of the user program, which would remove the SW2/SW3
+ * button dance from a reflash. FLASH->STATR bit 14 is the switch, armed behind
+ * the BOOT_MODEKEYR key sequence, and acted on by the NEXT reset.
+ *
+ * IT DOES NOT WORK YET. Arming it with the SDK's SystemReset_StartMode() and
+ * then resetting brings the board back in the user program every time. The reset
+ * itself is fine - NVIC_SystemReset() writes NVIC->CFGR = NVIC_KEY3|(1<<7),
+ * which is this core's PFIC system reset, and the board does reboot. What does
+ * not happen is the switch.
+ *
+ * Three candidates, hence the commands below rather than a guess:
+ *   - FLASH_Lock() at the end of SystemReset_StartMode() may clear bit 14 again
+ *     before the reset ever sees it;
+ *   - the boot area may be locked (FLASH_STATR_BOOT_LOCK, 0x8000);
+ *   - the bit may only be honoured by a power-on reset, not a software one.
+ *
+ * BOOTSTAT reads the register so the bit can be watched. BOOTARM arms it two
+ * ways - the SDK's function, or the same sequence without re-locking flash - and
+ * reports the register afterwards, which separates "does not stick" from "sticks
+ * but is ignored". RESET resets without arming anything, so the reset path can
+ * be exercised on its own.
+ * -----------------------------------------------------------------------
+ */
+
+/* Decoded so a reply can be read without the datasheet to hand. */
+static void Boot_Report(const char *tag, const char *what, uint32_t statr)
+{
+    Protocol_Send(tag, "OK", "%s statr=%08lX boot_mode=%u boot_lock=%u boot_ava=%u boot_status=%u",
+                  what, (unsigned long)statr,
+                  (unsigned)((statr & FLASH_STATR_BOOT_MODE) ? 1 : 0),
+                  (unsigned)((statr & FLASH_STATR_BOOT_LOCK) ? 1 : 0),
+                  (unsigned)((statr & FLASH_STATR_BOOT_AVA) ? 1 : 0),
+                  (unsigned)((statr & FLASH_STATR_BOOT_STATUS) ? 1 : 0));
+}
+
+static void Protocol_Cmd_Bootstat(const char *tag, char *cursor)
+{
+    (void)cursor;
+    Boot_Report(tag, "now", FLASH->STATR);
+}
+
+/* BOOTARM <0|1>: arm the boot-section switch and report the register after.
+ *   0 - the SDK's SystemReset_StartMode(), which re-locks flash at the end
+ *   1 - the same key sequence, leaving flash unlocked, to test whether the
+ *       re-lock is what clears the bit
+ * Does NOT reset: that is RESET, so the register can be read in between. */
+static void Protocol_Cmd_Bootarm(const char *tag, char *cursor)
+{
+    unsigned long how;
+
+    if (!Protocol_Parse_Uint(Protocol_Next_Token(&cursor), 10, 1, &how))
+    {
+        Protocol_Send(tag, "ERR", "ARG expected 0 (SDK) or 1 (no re-lock)");
+        return;
+    }
+
+    if (how == 0)
+    {
+        SystemReset_StartMode(Start_Mode_BOOT);
+    }
+    else
+    {
+        FLASH_Unlock();
+        FLASH->BOOT_MODEKEYR = BOOT_MODEKEYP_MODEKEYR1;
+        FLASH->BOOT_MODEKEYR = BOOT_MODEKEYP_MODEKEYR2;
+        FLASH->STATR |= FLASH_STATR_BOOT_MODE;
+        /* deliberately not FLASH_Lock() */
+    }
+
+    Boot_Report(tag, how ? "armed-nolock" : "armed-sdk", FLASH->STATR);
+}
+
+/* RESET: software reset, nothing armed. Stops charging first and flushes the
+ * reply, so the host sees an acknowledgement rather than the port vanishing. */
+static void Protocol_Cmd_Reset(const char *tag, char *cursor)
+{
+    (void)cursor;
+
+    g_charge_mask = 0;
+    Ch446q_Reset();
+    Dummy_Load_Update();
+
+    Protocol_Send(tag, "OK", "resetting, charging stopped");
+    USB_CDC_Poll();
+    Delay_Ms(50);
+
+    NVIC_SystemReset();
+}
+
 static void Protocol_Cmd_Enable(const char *tag, char *cursor)
 {
     unsigned long channel, state;
@@ -1450,6 +1545,18 @@ static void Protocol_Dispatch(const char *tag, char *cursor)
     else if (strcmp(cmd, "MONITOR") == 0)
     {
         Protocol_Cmd_Monitor(tag, cursor);
+    }
+    else if (strcmp(cmd, "BOOTSTAT") == 0)
+    {
+        Protocol_Cmd_Bootstat(tag, cursor);
+    }
+    else if (strcmp(cmd, "BOOTARM") == 0)
+    {
+        Protocol_Cmd_Bootarm(tag, cursor);
+    }
+    else if (strcmp(cmd, "RESET") == 0)
+    {
+        Protocol_Cmd_Reset(tag, cursor);
     }
     else if (strcmp(cmd, "VREF") == 0)
     {
