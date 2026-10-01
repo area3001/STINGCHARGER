@@ -96,7 +96,7 @@ reconnects it to the charger if it's configured to charge (see "exclusivity"
 below). Every other channel is left untouched throughout.
 
 - `ch`: `0`-`9`.
-- Response: `<tag> OK <ch> <mv> <counts>` - `mv` is millivolts, `counts` the
+- Response: `<tag> OK <ch> <mv> <counts> beacon=<n>` - `mv` is millivolts, `counts` the
   raw averaged ADC reading, both decimal.
 - `BUSY` if any channel is currently connected to the external monitor.
 
@@ -274,6 +274,32 @@ distinguish a good calibration from a lucky one. The value lives in RAM only and
 does not survive a reset, deliberately - a stale calibration silently applied to a
 different board would be worse than none.
 
+### Channel numbers, and why every per-cell record also carries a beacon
+
+A **channel** is a position this firmware addresses; a **beacon** is the tag sitting in
+it, numbered from 1 in the order tags are cut from the sheet. This firmware's rule is
+`beacon = channel + 1`, and it says so in its `!READY` banner:
+
+```
+!READY config 10 beacon=ch+1
+```
+
+The reason to state it, and to repeat the beacon in every record naming a single cell,
+is that **the channel number alone does not identify a cell**. Another firmware for this
+same board numbers channel 0 as the *other* end of the sheet, so the same channel number
+means a different tag. Both are physically correct — they agree that `BAT.CH0` is beacon
+10 — they simply count channels in opposite directions.
+
+So a log that records only channel numbers cannot be read without knowing which build
+produced it, and that build is usually nowhere in the file. A log that records the
+beacon can: beacon numbers are comparable across both firmwares, because both map their
+own channels to the same physical tags.
+
+**Masks are channel-numbered**, not beacon-numbered — `CHARGE`, `STATUS`'s `mask`/`cut`/
+`prs`, and `!PANEL`'s fields. A mask is a set rather than a cell, so there is nothing to
+append a beacon to; quote the command form along with the value (`CHARGE 153 1`) and the
+numbering is implied by the command.
+
 ### `PROG [ON|OFF]` - the UART pass-through port
 
 The device can expose a second USB-CDC port (instance 1, named `prog`) which is
@@ -389,7 +415,7 @@ the same stream. Currently only the button-triggered channel scan
 (`Run_Channel_Scan()` in `main.c`) produces these:
 
 ```
-!MEAS <ch> <mv>
+!MEAS <ch> <mv> beacon=<n>
 ```
 
 One per channel, in channel order, as the scan sweeps all 10 - same

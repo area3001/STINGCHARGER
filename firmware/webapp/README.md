@@ -40,10 +40,11 @@ to the program connector and does **not** speak this protocol.
   the tag number is what a person is looking at and what the board's own
   documentation counts from 1, while the channel is what the device speaks and
   what every event line in the log says. Showing one while meaning the other is
-  how an off-by-one reaches a bug report. Note that naming a tag implies a
-  numbering convention, and this project has two - see the repository's
-  `NUMBERING.md`; this table follows the firmware's own, tag `n+1` for channel
-  `n`. Per row: a Charging/Monitoring/Idle status badge,
+  how an off-by-one reaches a bug report. The tag number is **taken from the device**,
+  which appends `beacon=<n>` to every `!MEAS`, rather than computed here - so this page
+  cannot disagree with the firmware about which cell a channel holds, even on firmware
+  that numbers channels the other way round. Until a measurement arrives it falls back
+  to `n+1`, which is the connected firmware's own rule. Per row: a Charging/Monitoring/Idle status badge,
   its voltage (via `MEAS`, colored the same red/empty - yellow/charging -
   green/full as the board's LEDs), an enable toggle (`ENABLE`), and a
   connect/disconnect button for the external-monitor header (`MONITOR`).

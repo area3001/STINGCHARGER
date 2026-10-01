@@ -448,7 +448,13 @@ class StingCharger extends EventTarget {
     const [type, ...rest] = body.split(' ');
     if (type === 'MEAS') {
       const [ch, mv] = rest.map(Number);
-      this.dispatchEvent(new CustomEvent('measurement', { detail: { channel: ch, mv } }));
+      /* The device appends "beacon=<n>": the tag's position on the sheet, which is
+       * physical where the channel number is not. Taken from the device rather than
+       * computed here, so this page cannot disagree with the firmware about which cell
+       * a channel holds. Absent on older firmware, hence the undefined. */
+      const beaconField = rest.find((f) => f.startsWith('beacon='));
+      const beacon = beaconField === undefined ? undefined : Number(beaconField.slice(7));
+      this.dispatchEvent(new CustomEvent('measurement', { detail: { channel: ch, mv, beacon } }));
     } else if (type === 'PANEL') {
       const first = Number(rest[0]);
       const faults = parseInt(rest[1], 16);
@@ -507,6 +513,12 @@ const device = new StingCharger();
  * channel can't be charging while it is. chargeMask assumes every channel
  * charges by default, matching the firmware's own default - like the
  * firmware, it's only ever updated by a successful CHARGE, never read back. */
+/* Beacon number per channel, as the device reported it in its last !MEAS. Undefined
+ * until it does, in which case the table falls back to channel + 1 - which is this
+ * firmware's own rule, so the fallback is right for it and wrong only for firmware that
+ * numbers the other way and does not say so. */
+const reportedBeacon = new Array(NUM_CHANNELS).fill(undefined);
+
 let chargeMask = (1 << NUM_CHANNELS) - 1;
 /* Channels the device keeps off the charger as cut, from its last !PANEL -
  * whatever chargeMask says. Unknown until a button scan, so assumed none. */
@@ -555,7 +567,13 @@ device.addEventListener('disconnected', () => {
     connLabel.textContent = 'USB reconnecting…';
   }
 });
-device.addEventListener('measurement', (e) => setVoltage(e.detail.channel, e.detail.mv));
+device.addEventListener('measurement', (e) => {
+  if (e.detail.beacon !== undefined && Number.isFinite(e.detail.beacon)) {
+    reportedBeacon[e.detail.channel] = e.detail.beacon;
+    setTagLabel(e.detail.channel);
+  }
+  setVoltage(e.detail.channel, e.detail.mv);
+});
 device.addEventListener('panel', (e) => {
   cutMask = e.detail.cut;
   renderSheet(e.detail.first, e.detail.faults);
@@ -622,12 +640,23 @@ function renderSheet(first, faults) {
  *
  * `ch` itself stays the protocol's 0-9 throughout: every command sent to the
  * device and every element id uses it unchanged. */
+/* Rewrites one row's label from what the device reported, if it has. Keeps the channel
+ * beside it either way - the tag number is what a person reads, the channel is what the
+ * protocol and the log say, and showing one while meaning the other is how an
+ * off-by-one reaches a bug report. */
+function setTagLabel(ch) {
+  const cell = el('pos-' + ch);
+  if (!cell) return;
+  const beacon = reportedBeacon[ch] ?? ch + 1;
+  cell.innerHTML = `Tag ${beacon}<span class="pos-ch">ch${ch}</span>`;
+}
+
 function buildRows() {
   for (let ch = 0; ch < NUM_CHANNELS; ch++) {
     const tr = document.createElement('tr');
     tr.innerHTML = `
       <td><input type="checkbox" class="ch-select" id="sel-${ch}" data-ch="${ch}"></td>
-      <td class="pos">Tag ${ch + 1}<span class="pos-ch">ch${ch}</span></td>
+      <td class="pos" id="pos-${ch}">Tag ${ch + 1}<span class="pos-ch">ch${ch}</span></td>
       <td><span class="status" id="status-${ch}"></span></td>
       <td><span class="mv unknown" id="mv-${ch}">-</span></td>
       <td><span class="sheet" id="sheet-${ch}">-</span></td>

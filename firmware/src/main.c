@@ -397,6 +397,17 @@ static uint8_t  g_panel_first = NUM_CHANNELS;
 static uint16_t g_panel_faults = 0;
 
 /* Whether a channel goes on the charger: selected, and not cut. */
+/* The beacon a channel holds: the tag's position on the sheet, counted from 1 in the
+ * order tags are cut. Physical and convention-free, which the channel number is not -
+ * this firmware numbers channel 0 as the first cell used, while the lab firmware
+ * numbers it the other way round, so the same channel number means a different cell
+ * in each. Reported alongside the channel in every per-cell record so a capture says
+ * what it measured without the reader having to know which build produced it.
+ *
+ * Both numberings agree on the physical mapping (BAT.CH0 is beacon 10 either way), so
+ * a beacon number is comparable across them where a channel number is not. */
+#define CHANNEL_BEACON(ch) ((ch) + 1)
+
 #define CHANNEL_CHARGES(ch) ((((g_charge_mask & (uint16_t)~g_cut_mask) >> (ch)) & 1u) != 0)
 
 /* Channel currently connected to the external-monitor header (Y7,
@@ -1400,7 +1411,8 @@ static void Protocol_Cmd_Meas(const char *tag, char *cursor)
      * same 2.7 V rail the cells charge from, so a sagging rail makes readings
      * come out high. Raw counts let a log be reinterpreted once that is
      * characterised; millivolts alone cannot be undone. */
-    Protocol_Send(tag, "OK", "%u %u %u", (unsigned)channel, (unsigned)mv, (unsigned)counts);
+    Protocol_Send(tag, "OK", "%u %u %u beacon=%u", (unsigned)channel, (unsigned)mv,
+                  (unsigned)counts, (unsigned)CHANNEL_BEACON(channel));
 }
 
 static void Protocol_Cmd_Vref(const char *tag, char *cursor)
@@ -1931,7 +1943,8 @@ static void Protocol_Report_Cached_State(void)
 
     for (uint8_t ch = 0; ch < NUM_CHANNELS; ch++)
     {
-        Protocol_Send_Event("MEAS %u %u", (unsigned)ch, (unsigned)channel_mv[ch]);
+        Protocol_Send_Event("MEAS %u %u beacon=%u", (unsigned)ch, (unsigned)channel_mv[ch],
+                            (unsigned)CHANNEL_BEACON(ch));
     }
     Protocol_Send_Event("PANEL %u %03X %03X", (unsigned)g_panel_first, (unsigned)g_panel_faults,
                         (unsigned)g_cut_mask);
@@ -1954,7 +1967,9 @@ static void Protocol_Service(void)
      * Serial and pyserial both raise it - measured, see LINESTATE. */
     if (USB_CDC_TakeDtrRise(USB_CDC_REPORT_PORT))
     {
-        Protocol_Send_Event("READY config %u", (unsigned)NUM_CHANNELS);
+        /* The rule, not just the count: a log that contains this line needs nothing
+         * external to say which cell a channel number meant. */
+        Protocol_Send_Event("READY config %u beacon=ch+1", (unsigned)NUM_CHANNELS);
         Protocol_Report_Cached_State();
     }
 
@@ -2073,7 +2088,8 @@ static void Scan_Channel(uint8_t channel)
 
                 if (USB_CDC_IsOpen(USB_CDC_REPORT_PORT))
                 {
-                    Protocol_Send_Event("MEAS %u %u", (unsigned)channel, (unsigned)mv);
+                    Protocol_Send_Event("MEAS %u %u beacon=%u", (unsigned)channel, (unsigned)mv,
+                                        (unsigned)CHANNEL_BEACON(channel));
                 }
                 USB_CDC_Poll(); /* flush this channel's report before moving on */
 
