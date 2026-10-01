@@ -283,22 +283,38 @@ class StingCharger extends EventTarget {
      * open), so it is latched here rather than only dispatched. */
     this.sawReady = false;
 
+    /* Both pipe promises are kept, not discarded. A pipeTo() holds a lock on
+     * port.readable/port.writable until it settles, and port.close() fails while
+     * either is locked - so disconnect() has to await these before closing, or
+     * the port is never released and the next open() reports it as already
+     * open. */
     const textDecoder = new TextDecoderStream();
-    port.readable.pipeTo(textDecoder.writable).catch(() => {});
+    this.readableClosed = port.readable.pipeTo(textDecoder.writable);
     this.lineStream = textDecoder.readable.pipeThrough(new TransformStream(new LineBreakTransformer()));
     this.reader = this.lineStream.getReader();
 
     const textEncoder = new TextEncoderStream();
-    textEncoder.readable.pipeTo(port.writable).catch(() => {});
+    this.writableClosed = textEncoder.readable.pipeTo(port.writable);
     this.writer = textEncoder.writable.getWriter();
 
     this.port = port;
     this._readLoop();
   }
 
+  /* Tears the connection down in the one order that actually releases the port:
+   * cancel the reader, wait for the inbound pipe to settle (which unlocks
+   * port.readable), close the writer, wait for the outbound pipe, and only then
+   * close the port. Skipping the two waits leaves port.readable/port.writable
+   * locked, port.close() fails, and the port stays open for the lifetime of the
+   * page - which looks like "the port is already open" on the next connect. */
   async disconnect() {
     const port = this.port;
+    const readableClosed = this.readableClosed;
+    const writableClosed = this.writableClosed;
+
     this.port = null;
+    this.readableClosed = null;
+    this.writableClosed = null;
 
     for (const { reject, timeoutId } of this.pending.values()) {
       clearTimeout(timeoutId);
@@ -310,12 +326,28 @@ class StingCharger extends EventTarget {
       await this.reader.cancel().catch(() => {});
       this.reader = null;
     }
+    if (readableClosed) await readableClosed.catch(() => {});
+
     if (this.writer) {
       await this.writer.close().catch(() => {});
       this.writer = null;
     }
+    if (writableClosed) await writableClosed.catch(() => {});
+
     if (port) {
-      await port.close().catch(() => {});
+      try {
+        await port.close();
+      } catch (e) {
+        /* Expected when the device pulled itself off the bus (a PROG switch):
+         * there is nothing left to close. Anywhere else it means the port is
+         * still held, which the next connect would otherwise report as a
+         * baffling "already open" - so say it here, where the cause is. */
+        if (!this.expectReenumeration) {
+          this.dispatchEvent(
+            new CustomEvent('log', { detail: { kind: 'err', text: 'Could not release the port: ' + e.message } })
+          );
+        }
+      }
     }
   }
 
