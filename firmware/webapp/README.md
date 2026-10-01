@@ -67,6 +67,40 @@ to the program connector and does **not** speak this protocol.
   manual pick is checked the same way, with a `PING` as a fallback for a browser
   that doesn't raise DTR on open. Pick the program port by mistake and you are
   told so, rather than being left looking at what seems like a dead board.
+- **Flash firmware** over USB, with no buttons held and nothing unplugged. Pick a
+  `.bin` (`.hex` and `.elf` work too) and press **Flash**: the board is asked to
+  reboot into WCH's ISP bootloader with the `BOOTLOADER` command, the image is
+  written and verified, and the reset at the end brings the application firmware
+  back up - after which the app reconnects itself. The chip is identified first and
+  a write is refused unless the bootloader reports `0x5623`, the CH32X035G8U6.
+  That is checked as the raw `(chipId, deviceType)` pair rather than by name,
+  because `wchisp-web`'s built-in chip database has no entry for this part and
+  prints it as `Unknown[0x5623]` - a name check rejects the very chip this firmware
+  is built for.
+
+  Two notes on how this is put together. The ISP work is done by
+  [`wchisp-web`](https://www.npmjs.com/package/wchisp-web), loaded from a CDN at a
+  pinned version with an integrity hash rather than committed to this repository:
+  it is **GPL-2.0-only** and this repository is MIT, so shipping the file here
+  would make the combined page GPL-2.0 as well. The cost is that the flasher alone
+  needs network the first time; if the script does not load, it says so and the
+  rest of the page is unaffected.
+
+  The second note is about the browser's permission model, which is the only
+  genuinely awkward part. WebUSB's `requestDevice()` must be called from a user
+  gesture, and at the instant of the click the bootloader does not exist yet - the
+  board is still running the application, so there is nothing to grant permission
+  to. So the device chooser is opened *before* the board is rebooted, which reads
+  backwards but works: the chooser is live, and the bootloader appears in the list
+  while you are already looking at it.
+
+  **The chooser appears on every flash**, and that is not a shortcut left untaken.
+  `getDevices()` would skip it, but only for a device the browser still holds
+  permission for, and the WCH bootloader carries no USB serial number - every time
+  the board re-enters ISP the browser sees a new device and the previous grant does
+  not apply. This was measured rather than assumed: an earlier version of this panel
+  remembered the grant and skipped the dialog, and the skipped attempt failed every
+  time with nothing permitted to open.
 - **Measure/monitor/charge exclusivity** (see `PROTOCOL.md`): only one
   channel at a time can be measured or connected to the external monitor,
   and a channel can't be charging while it's being measured or monitored -

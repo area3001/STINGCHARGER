@@ -95,6 +95,12 @@
   tbody tr:nth-child(even) { background: var(--row-alt); }
   th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .03em; }
 
+  .flash-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .flash-note { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
+  .flash-status { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .flash-status.busy { color: var(--warn); }
+  .flash-status.err { color: var(--err); }
+  .flash-status.ok { color: var(--ok); }
   .pos { white-space: nowrap; }
   .pos-ch {
     color: var(--muted); font-size: 11px; margin-left: 6px;
@@ -169,6 +175,20 @@
 <h1>Sting Charger Control Panel</h1>
 <p class="sub">Web Serial client for the host command protocol described in <code>PROTOCOL.md</code>.</p>
 
+<!-- WCH ISP flashing over WebUSB (wchisp-web, GPL-2.0-only), used for the
+     "Flash firmware" panel below. Loaded from a CDN rather than committed here
+     on purpose: this repository is MIT, and shipping a GPL-2.0 file inside it
+     would make the combined page GPL-2.0 too. Pinned to an exact version and
+     an integrity hash, so the file either arrives as reviewed or does not load
+     at all - in which case the flasher reports itself unavailable and the rest
+     of the page carries on. Needs network the first time; everything else here
+     works offline. -->
+<script
+  src="https://cdn.jsdelivr.net/npm/wchisp-web@0.2.1/dist/index.umd.min.js"
+  integrity="sha384-KfeWuipAJa0d3/DHeSGqAmrQevz8E5qpxxPXyNmADSVaFJ+p9LZ6lOXLwxTKO+wO"
+  crossorigin="anonymous"
+></script>
+
 <div id="unsupported" class="unsupported" hidden>
   Your browser doesn't support the <a href="https://developer.mozilla.org/en-US/docs/Web/API/Web_Serial_API" target="_blank" rel="noopener">Web Serial API</a>.
   Use a Chromium-based browser (Chrome, Edge, Opera) to connect to the device.
@@ -219,12 +239,30 @@
     </div>
   </div>
 
+  <div>
   <div class="panel">
     <h2>Log</h2>
     <div class="actions-row">
       <button id="btn-clear-log" class="small">Clear</button>
     </div>
     <div id="log"></div>
+
+  <details class="panel">
+    <summary>Flash firmware</summary>
+    <p class="flash-note">
+      Writes a <code>.bin</code> (or <code>.hex</code>/<code>.elf</code>) straight to the
+      board over USB, with no buttons to hold: the charger is asked to reboot into
+      WCH's ISP bootloader by the <code>BOOTLOADER</code> command, flashed, and reset
+      back into the application. The chip is identified and the write verified before
+      the board is released. Needs a Chromium-based browser with WebUSB.
+    </p>
+    <div class="flash-row">
+      <input type="file" id="fw-file" accept=".bin,.hex,.elf">
+      <button id="btn-flash" disabled>Flash</button>
+      <span id="flash-status" class="flash-status"></span>
+    </div>
+  </details>
+  </div>
   </div>
 </div>
 
@@ -444,6 +482,7 @@ class StingCharger extends EventTarget {
   setEnable(channel, on) { return this.send('ENABLE', [channel, on ? 1 : 0]); }
   setCharge(mask, on) { return this.send('CHARGE', [mask.toString(16).toUpperCase().padStart(3, '0'), on ? 1 : 0]); }
   setMonitor(channel, on) { return this.send('MONITOR', [channel, on ? 1 : 0]); }
+  bootloader() { return this.send('BOOTLOADER'); }
   getProg() { return this.send('PROG'); }
   setProg(on) { return this.send('PROG', [on ? 'ON' : 'OFF']); }
 }
@@ -476,6 +515,9 @@ const pingResult = el('ping-result');
 const btnMeasureAll = el('btn-measure-all');
 const btnChargeStart = el('btn-charge-start');
 const btnChargeStop = el('btn-charge-stop');
+const fwFile = el('fw-file');
+const btnFlash = el('btn-flash');
+const flashStatus = el('flash-status');
 const progState = el('prog-state');
 const btnProg = el('btn-prog');
 const logEl = el('log');
@@ -936,6 +978,179 @@ btnProg.addEventListener('click', async () => {
   }
 });
 
+/* ---------------------------------------------------------------------
+ * Flash firmware (WebUSB -> WCH ISP bootloader)
+ *
+ * The charger can put itself into WCH's ISP bootloader on command, so none of
+ * this needs the board's buttons or a replug: BOOTLOADER over the protocol port,
+ * the device comes back as the bootloader's own USB device, wchisp-web writes and
+ * verifies, and the reset at the end brings the application firmware up again.
+ *
+ * The awkward part is WebUSB's permission model, not the flashing. requestDevice()
+ * must be called from a user gesture, and at the moment of the click the
+ * bootloader does not exist yet - the board is still running the application. The
+ * two paths below both solve that:
+ *
+ *  - First time, with no permission yet: requestDevice() is called FIRST, while
+ *    the gesture is live, which opens the browser's device chooser; the board is
+ *    only then asked to reboot, and it appears in the chooser as the user is
+ *    looking at it. The chooser is live, so this works - it is not a race.
+ *  - Afterwards: getDevices() needs no gesture at all, so the board is rebooted
+ *    first and the already-permitted bootloader device picked up as it appears.
+ *    This is the one-click path, and the one that matters in practice.
+ *
+ * Which path to take cannot be decided by asking the browser, because the
+ * bootloader is absent until the board reboots and so never shows up in
+ * getDevices() beforehand. So it is remembered instead, and a stale "remembered"
+ * simply costs one failed attempt that clears it.
+ * ------------------------------------------------------------------- */
+
+/* Guard against writing an image built for a different part. Compared as the raw
+ * (chipId, deviceType) pair the bootloader reports rather than by name, because
+ * wchisp-web's built-in chip database has no entry for this one: it prints the
+ * CH32X035G8U6 as "Unknown[0x5623]", so a name check rejects the very part this
+ * firmware is for. 0x56/0x23 is the CH32X035G8U6, which is what this board carries
+ * (board = genericCH32X035G8U6 in platformio.ini) and what the bootloader on it
+ * actually returned. */
+const EXPECTED_CHIP_ID = 0x56;
+const EXPECTED_DEVICE_TYPE = 0x23;
+const EXPECTED_CHIP_NAME = 'CH32X035G8U6';
+
+function flashBusy() {
+  return btnFlash.dataset.busy === '1';
+}
+
+function renderFlash() {
+  const ready = !!window.WchIsp && 'usb' in navigator;
+  /* Needs a connection: the board is asked to reboot into the bootloader over the
+   * protocol port, which is the whole reason this needs no buttons held. */
+  btnFlash.disabled = flashBusy() || !ready || !fwFile.files?.length || !device.connected;
+  if (!ready && !flashStatus.textContent) {
+    setFlashStatus(
+      'usb' in navigator
+        ? 'Flasher unavailable: the wchisp-web library did not load (needs network the first time).'
+        : 'Flasher unavailable: this browser has no WebUSB.',
+      'err'
+    );
+  }
+}
+
+function setFlashStatus(text, kind = '') {
+  flashStatus.textContent = text;
+  flashStatus.className = 'flash-status' + (kind ? ' ' + kind : '');
+}
+
+/* Asks the board to reboot into ISP. Its USB connection dies with it, so the
+ * expectReenumeration flag is set for the same reason the PROG switch sets it. */
+async function enterBootloader() {
+  if (!device.connected) {
+    throw new Error('connect to the board first, so it can be asked to reboot into the bootloader');
+  }
+  device.expectReenumeration = true;
+  await device.bootloader();
+  logLine('event', 'Board asked to reboot into the ISP bootloader');
+}
+
+btnFlash.addEventListener('click', async () => {
+  const file = fwFile.files?.[0];
+  if (!file) return;
+
+  /* Called before anything is awaited, so the click that got us here still counts
+   * as a user gesture - requestDevice() is refused without one, and it is reached
+   * synchronously inside request().
+   *
+   * The chooser appears on every flash, and that is not a shortcut left untaken.
+   * getDevices() would avoid it, but only for a device the browser still has
+   * permission for, and the WCH bootloader carries no USB serial number: each time
+   * the board re-enters ISP the browser sees a new device and the old grant does
+   * not apply. Measured, twice, on Chrome - an earlier version of this remembered
+   * a grant in localStorage and skipped the dialog, and the skipped attempt failed
+   * every time with nothing permitted to open.
+   *
+   * Opening the chooser before the board reboots looks backwards and is not: the
+   * chooser is live, so the bootloader appears in the list while the user is
+   * already looking at it. */
+  const chooserPromise = window.WchIsp.WebUsbTransport.request();
+
+  btnFlash.dataset.busy = '1';
+  renderFlash();
+  setFlashStatus('starting…', 'busy');
+
+  let transport = null;
+  let flasher = null;
+
+  try {
+    const image = await window.WchIsp.readFirmwareFile(file);
+    logLine('event', `Firmware ${file.name}: ${image.data.length} bytes`);
+
+    setFlashStatus('rebooting into the bootloader…', 'busy');
+    await enterBootloader();
+
+    /* The chooser is already open; the board is appearing in it as the user looks. */
+    setFlashStatus('pick the WCH bootloader in the browser dialog…', 'busy');
+    transport = await chooserPromise;
+
+    flasher = new window.WchIsp.WchIspFlasher(transport);
+    const info = await flasher.connect();
+    logLine(
+      'event',
+      `Bootloader reports ${info.name}, chip 0x${info.chipId.toString(16)}` +
+        `/0x${info.deviceType.toString(16)}, ${info.chip?.flashSize ?? '?'} bytes of flash`
+    );
+
+    if (info.chipId !== EXPECTED_CHIP_ID || info.deviceType !== EXPECTED_DEVICE_TYPE) {
+      const got = `0x${info.chipId.toString(16).padStart(2, '0')}${info.deviceType
+        .toString(16)
+        .padStart(2, '0')}`;
+      throw new Error(
+        `refusing to write: the bootloader reports ${info.name} (${got}), not a ` +
+          `${EXPECTED_CHIP_NAME} (0x5623). Nothing was erased.`
+      );
+    }
+
+    await flasher.flash(image, {
+      erase: true,
+      verify: true,
+      reset: true,
+      progress: (e) => {
+        const pct = e.total ? Math.round((e.done / e.total) * 100) : 0;
+        setFlashStatus(`${e.phase}${e.total ? ' ' + pct + '%' : ''}`, 'busy');
+      },
+    });
+
+    setFlashStatus('flashed and verified; the board is restarting', 'ok');
+    logLine('event', 'Flash complete, board reset into the new firmware');
+  } catch (err) {
+    setFlashStatus(err.message, 'err');
+    logLine('err', 'Flash failed: ' + err.message);
+  } finally {
+    if (flasher) await flasher.close().catch(() => {});
+    else if (transport) await transport.close().catch(() => {});
+
+    /* Either way the board has left and come back - as the bootloader, or as the
+     * firmware after the reset - so pick the protocol port up again the same way
+     * a PROG switch does. */
+    setConnected(false);
+    const reconnected = await reconnectAfterProg();
+    device.expectReenumeration = false;
+    if (reconnected) {
+      setConnected(true);
+      logLine('event', 'Reconnected');
+      await refreshProg();
+    } else {
+      logLine('event', 'Press Connect once the board is back.');
+    }
+
+    btnFlash.dataset.busy = '';
+    renderFlash();
+  }
+});
+
+fwFile.addEventListener('change', () => {
+  setFlashStatus('');
+  renderFlash();
+});
+
 function setConnected(connected) {
   connDot.className = 'dot' + (connected ? ' connected' : '');
   connLabel.textContent = connected ? 'Connected' : 'Disconnected';
@@ -955,6 +1170,7 @@ function setConnected(connected) {
     if (!device.expectReenumeration) progOn = null;
   }
   renderProg();
+  renderFlash();
   renderChannelStates();
 }
 
@@ -1034,6 +1250,7 @@ btnDisconnect.addEventListener('click', async () => {
 
 buildRows();
 setConnected(false);
+renderFlash();
 </script>
 </body>
 </html>

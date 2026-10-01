@@ -396,10 +396,15 @@ pio run
 
 ## Flashing
 
-`BOOTLOADER` over USB (see `PROTOCOL.md`) resets a running board straight into
-ISP, so the button sequence below is only needed when the firmware is not running
-or does not enumerate. The upload must follow immediately - the bootloader times
-out in a few seconds.
+The easiest route is the web app: open [`webapp/`](webapp/), pick a `.bin` in its
+**Flash firmware** panel and press Flash. It sends `BOOTLOADER` itself, writes and
+verifies over WebUSB, and resets the board back into the application - no buttons,
+no replug, and no toolchain. See [`webapp/README.md`](webapp/README.md).
+
+From a shell, `BOOTLOADER` over USB (see `PROTOCOL.md`) resets a running board
+straight into ISP, so the button sequence below is only needed when the firmware is
+not running or does not enumerate. The upload must follow immediately - the
+bootloader times out in a few seconds.
 
 The easiest way to flash Sting Charger is using the USB-C port and a tool like
 [wchisp](https://github.com/ch32-rs/wchisp). First, disconnect the USB cable. While holding
