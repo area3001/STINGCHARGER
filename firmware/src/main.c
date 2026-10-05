@@ -1185,6 +1185,18 @@ static void Uart_Bridge_Service(void)
  * -----------------------------------------------------------------------
  */
 
+/* Set by fw_version.py from git: a semantic version, e.g. "0.1.0", or
+ * "0.1.1-dev+fed79c5" between releases (rule in version.py). Reported in the
+ * !READY banner and by VERSION, so a host can tell which build a board runs. */
+#ifndef FW_VERSION
+#define FW_VERSION "unknown"
+#endif
+/* The banner is "!READY config 10 beacon=ch+1 fw=" (32 characters) plus this,
+ * and Protocol_Send_Event() drops a line of 62 or more whole - which would cost
+ * hosts the banner they identify this port by, not just the version. 28 leaves
+ * one character spare and still fits "10.10.10-dev+fed79c5.dirty" (26). */
+_Static_assert(sizeof(FW_VERSION) - 1 <= 28, "FW_VERSION too long for the !READY banner");
+
 #define PROTOCOL_LINE_MAX  (64)
 #define PROTOCOL_TAG_MAX   (8) /* documented in PROTOCOL.md; enforced in Protocol_Process_Line() */
 #define PROTOCOL_CHARGE_MASK_MAX ((1u << NUM_CHANNELS) - 1) /* 0x3FF: one bit per channel */
@@ -1807,6 +1819,13 @@ static void Protocol_Cmd_Scan(const char *tag, char *cursor)
     USB_CDC_Poll();
 }
 
+/* VERSION: which build this is - see FW_VERSION. */
+static void Protocol_Cmd_Version(const char *tag, char *cursor)
+{
+    (void)cursor;
+    Protocol_Send(tag, "OK", "fw=%s", FW_VERSION);
+}
+
 /* STATUS: the state a host cannot otherwise ask for.
  *
  * Everything here was already known to the firmware and visible only as LED colours
@@ -1995,6 +2014,10 @@ static void Protocol_Dispatch(const char *tag, char *cursor)
     {
         Protocol_Cmd_Scan(tag, cursor);
     }
+    else if (strcmp(cmd, "VERSION") == 0)
+    {
+        Protocol_Cmd_Version(tag, cursor);
+    }
     else if (strcmp(cmd, "STATUS") == 0)
     {
         Protocol_Cmd_Status(tag, cursor);
@@ -2123,7 +2146,8 @@ static void Protocol_Service(void)
     {
         /* The rule, not just the count: a log that contains this line needs nothing
          * external to say which cell a channel number meant. */
-        Protocol_Send_Event("READY config %u beacon=ch+1", (unsigned)NUM_CHANNELS);
+        Protocol_Send_Event("READY config %u beacon=ch+1 fw=%s", (unsigned)NUM_CHANNELS,
+                            FW_VERSION);
         Protocol_Report_Cached_State();
     }
 

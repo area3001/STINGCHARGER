@@ -281,7 +281,7 @@ it, numbered from 1 in the order tags are cut from the sheet. This firmware's ru
 `beacon = channel + 1`, and it says so in its `!READY` banner:
 
 ```
-!READY config 10 beacon=ch+1
+!READY config 10 beacon=ch+1 fw=0.1.0
 ```
 
 The reason to state it, and to repeat the beacon in every record naming a single cell,
@@ -474,6 +474,30 @@ talking to this protocol before sending real commands.
 
 - Response: `<tag> OK PONG`.
 
+### `VERSION` - which build this is
+
+No args. Reports the firmware version, the same value the `!READY` banner carries in
+its `fw=` field.
+
+- Response: `<tag> OK fw=<version>`.
+
+The version is a [semantic version](https://semver.org) taken from git tags at build
+time (`fw_version.py`, with the rule in `version.py`), and it considers only the firmware
+sources, so a documentation-only commit leaves it unchanged:
+
+| Build | Version |
+|---|---|
+| A release: sources identical to the newest `vX.Y.Z` tag | `X.Y.Z`, e.g. `0.1.0` |
+| Source changes after that tag | `X.Y.(Z+1)-dev+<hash>`, e.g. `0.1.1-dev+fed79c5` |
+| Built from uncommitted changes | the above with `dirty` in the build metadata, e.g. `0.1.0+dirty` |
+| Built outside a git checkout | `unknown` |
+
+A development build sorts after the release it follows and before the next one, as
+semver precedence says it should.
+
+Firmware from before this command answers it with `ERR`, and its banner has no `fw=`
+field. A host should treat either as "older than versioning", not as a fault.
+
 ## Unsolicited events (device -> host)
 
 Sent by the device on its own, never in response to a request - always
@@ -502,7 +526,7 @@ payload shape as a `MEAS` command's `OK` response, just unsolicited.
 
 
 ```
-!READY config <channels>
+!READY config <channels> beacon=ch+1 fw=<version>
 ```
 
 Sent once each time a host opens this port - the device sees DTR rise. It exists
@@ -511,7 +535,9 @@ which matters because `prog` is a transparent bridge to the UART bus shared by
 all ten tags: probing it to find out what it is delivers those bytes to every
 beacon. `prog` never sends this, or anything else of its own.
 
-Arrives about 55 ms after the port is opened.
+Arrives about 55 ms after the port is opened. `fw=` is the firmware version, as
+`VERSION` reports it; a host should parse fields by name, because older firmware
+sends fewer of them.
 
 **Wait for it before sending commands.** Anything written to the port before the device has
 armed its receive endpoint is lost - seen on two of three boots, always the query sent ahead
