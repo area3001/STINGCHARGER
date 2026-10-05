@@ -556,6 +556,11 @@ let cutMask = 0;
  * that carries the mask, so the first scan after connecting would otherwise
  * print numbers for channels it is about to call cut. */
 const lastMv = new Array(NUM_CHANNELS).fill(null);
+/* The reading before the latest one, and when each arrived, for the voltage
+ * tooltip's delta. Times are when this page received them. */
+const lastAt = new Array(NUM_CHANNELS).fill(null);
+const prevMv = new Array(NUM_CHANNELS).fill(null);
+const prevAt = new Array(NUM_CHANNELS).fill(null);
 /* When the voltages were last read as a set, so a reader can tell a fresh column
  * from one that stopped updating. The device sweeps every minute by itself and
  * the page shows each sweep as it arrives, but a number looks equally current
@@ -813,8 +818,25 @@ async function measureChannel(ch) {
 }
 
 function setVoltage(ch, mv) {
+  if (lastMv[ch] != null) {
+    prevMv[ch] = lastMv[ch];
+    prevAt[ch] = lastAt[ch];
+  }
   lastMv[ch] = mv;
+  lastAt[ch] = Date.now();
   renderVoltage(ch);
+}
+
+/* "+12 mV since 14:03:05 (61 s earlier)", or a note that there is nothing to
+ * compare with yet. */
+function deltaText(ch) {
+  if (prevMv[ch] == null) return 'No previous reading yet to compare with';
+  const d = lastMv[ch] - prevMv[ch];
+  const secs = Math.round((lastAt[ch] - prevAt[ch]) / 1000);
+  const when = new Date(prevAt[ch]).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const ago = secs >= 120 ? Math.round(secs / 60) + ' min' : secs + ' s';
+  return `${d > 0 ? '+' : d < 0 ? '\u2212' : '\u00b1'}${Math.abs(d)} mV since the previous reading ` +
+    `(${prevMv[ch]} mV at ${when}, ${ago} earlier)`;
 }
 
 /* A cut channel has no cell, so there is nothing to hold its node: once the
@@ -840,7 +862,7 @@ function renderVoltage(ch) {
   }
   span.textContent = mv == null ? '\u2014' : mv + ' mV';
   span.className = 'mv ' + mvClass(mv);
-  span.title = '';
+  span.title = mv == null ? '' : deltaText(ch);
 }
 
 async function toggleMonitor(ch) {
@@ -1481,6 +1503,9 @@ function setConnected(connected) {
     chargeMask = (1 << NUM_CHANNELS) - 1;
     cutMask = 0;
     lastMv.fill(null);
+    lastAt.fill(null);
+    prevMv.fill(null);
+    prevAt.fill(null);
     lastSweepAt = null;
     readyAt = null;
     monitorChannel = null;
