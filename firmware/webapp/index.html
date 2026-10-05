@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sting Charger Control Panel</title>
+<meta name="robots" content="noindex, nofollow">
 <style>
   :root {
     color-scheme: light dark;
@@ -257,19 +258,17 @@
   <details class="panel">
     <summary>Flash firmware</summary>
     <p class="flash-note">
-      Writes a <code>.bin</code> (or <code>.hex</code>/<code>.elf</code>) straight to the
-      board over USB, with no buttons to hold: the charger is asked to reboot into
-      WCH's ISP bootloader by the <code>BOOTLOADER</code> command, flashed, and reset
-      back into the application. The chip is identified and the write verified before
-      the board is released. Needs a Chromium-based browser with WebUSB.
+      <strong>Connected board:</strong> press Flash. The board reboots into its
+      bootloader by itself, is written and verified, and restarts.
     </p>
     <p class="flash-note">
-      <strong>Disconnect other CH32 boards first.</strong> The chip check below
-      confirms a CH32X035G8U6, which is not the same as confirming <em>this</em>
-      board — another CH32X035 would pass it. The board rebooted into the
-      bootloader is definitely this one, because the reboot goes over the port that
-      answered this protocol; but if a second board is sitting in ISP at the same
-      time, the browser's device dialog cannot tell you which is which.
+      <strong>First time, or a board that will not connect:</strong> press Flash
+      while disconnected, then switch the board off with SW3, hold SW2, switch it
+      back on, and release SW2. Pick the WCH device in the dialog within a few
+      seconds.
+    </p>
+    <p class="flash-note">
+      Keep other CH32 boards unplugged. Needs Chrome or Edge.
     </p>
     <p id="fw-board" class="flash-note">On the board: not connected</p>
     <div class="fw-source">
@@ -1214,9 +1213,10 @@ function flashBusy() {
 
 function renderFlash() {
   const ready = !!window.WchIsp && 'usb' in navigator;
-  /* Needs a connection: the board is asked to reboot into the bootloader over the
-   * protocol port, which is the whole reason this needs no buttons held. */
-  btnFlash.disabled = flashBusy() || !ready || !selectedFirmware() || !device.connected;
+  /* Connected, the board is asked to reboot into the bootloader over the protocol
+   * port, with no buttons held. Disconnected, the user puts it there with SW2/SW3 -
+   * the only way in for a board that has never had this firmware. */
+  btnFlash.disabled = flashBusy() || !ready || !selectedFirmware();
   if (!ready && !flashStatus.textContent) {
     setFlashStatus(
       'usb' in navigator
@@ -1380,11 +1380,17 @@ btnFlash.addEventListener('click', async () => {
     const image = await window.WchIsp.readFirmwareFile(file);
     logLine('event', `Firmware ${file.name}: ${image.data.length} bytes`);
 
-    setFlashStatus('rebooting into the bootloader…', 'busy');
-    await enterBootloader();
-
-    /* The chooser is already open; the board is appearing in it as the user looks. */
-    setFlashStatus('pick the WCH bootloader in the browser dialog…', 'busy');
+    if (device.connected) {
+      setFlashStatus('rebooting into the bootloader…', 'busy');
+      await enterBootloader();
+      /* The chooser is already open; the board is appearing in it as the user looks. */
+      setFlashStatus('pick the WCH bootloader in the browser dialog…', 'busy');
+    } else {
+      /* No connection, so nothing ties this to a particular board: the user puts
+       * one into ISP by hand, with the chooser already open to catch it. */
+      logLine('event', 'Not connected: waiting for a board put into ISP with SW2/SW3');
+      setFlashStatus('SW3 off, hold SW2, SW3 on, release SW2 - then pick the WCH device…', 'busy');
+    }
     transport = await chooserPromise;
 
     flasher = new window.WchIsp.WchIspFlasher(transport);

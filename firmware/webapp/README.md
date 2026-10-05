@@ -73,12 +73,20 @@ to the program connector and does **not** speak this protocol.
   banner was missed. When the page offers published firmware (below), the panel also
   says whether the board already runs it. A board on firmware from before version
   reporting is shown as such.
-- **Flash firmware** over USB, with no buttons held and nothing unplugged. Pick a
-  `.bin` (`.hex` and `.elf` work too), or use the **published firmware** (below),
-  and press **Flash**: the board is asked to
-  reboot into WCH's ISP bootloader with the `BOOTLOADER` command, the image is
-  written and verified, and the reset at the end brings the application firmware
-  back up - after which the app reconnects itself. A write is refused unless the
+- **Flash firmware** over USB. Pick a `.bin` (`.hex` and `.elf` work too), or use the
+  **published firmware** (below), and press **Flash**. With the board connected, no
+  buttons are needed: it is asked to reboot into WCH's ISP bootloader with the
+  `BOOTLOADER` command, the image is written and verified, and the reset at the end
+  brings the application firmware back up - after which the app reconnects itself.
+
+  **The first flash of a board needs the buttons**, because a board without this
+  firmware has no `BOOTLOADER` command to answer. The same goes for one whose
+  firmware does not run or does not enumerate. Press **Flash** while disconnected:
+  the device dialog opens. Then switch the board off with SW3, hold SW2, switch it
+  back on, release SW2, and pick the WCH device. The bootloader times out within a
+  few seconds, which is why the dialog is opened first. The USB cable stays plugged
+  in throughout. In this path nothing ties the write to a particular board, so
+  keep other CH32 boards unplugged. A write is refused unless the
   bootloader reports `0x5623`, the CH32X035G8U6. That is checked as the raw
   `(chipId, deviceType)` pair rather than by name, because `wchisp-web`'s built-in
   chip database has no entry for this part and prints it as `Unknown[0x5623]` - a
