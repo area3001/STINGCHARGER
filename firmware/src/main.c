@@ -440,6 +440,12 @@ static uint32_t prog_switch_in_ms = 0;
  * press also postpones the next automatic one. */
 static uint32_t auto_scan_in_ms = AUTO_SCAN_PERIOD_MS;
 
+/* AUTOSCAN 0 stops the unprompted sweeps until AUTOSCAN 1 or a reset. Every sweep
+ * closes each channel onto the charge rail for its presence test (Rail_Pass()),
+ * whether that channel is charging or not, so a minute's sweeps top up a cell that
+ * a capacity test is deliberately discharging. Button scans and SCAN still run. */
+static uint8_t g_autoscan_enabled = 1;
+
 /* Set when the scan the main loop is about to run was not asked for by a person:
  * it reports and updates exactly as a button scan does, but leaves the channel
  * LEDs showing charge status instead of taking them over with the VU meter. A
@@ -1819,6 +1825,32 @@ static void Protocol_Cmd_Scan(const char *tag, char *cursor)
     USB_CDC_Poll();
 }
 
+/* AUTOSCAN [0|1]: report, stop or restart the unprompted minute sweeps - see
+ * g_autoscan_enabled. Restarting waits a full period before the next sweep. */
+static void Protocol_Cmd_Autoscan(const char *tag, char *cursor)
+{
+    char *arg = Protocol_Next_Token(&cursor);
+
+    if (arg != NULL)
+    {
+        if (strcmp(arg, "0") == 0)
+        {
+            g_autoscan_enabled = 0;
+        }
+        else if (strcmp(arg, "1") == 0)
+        {
+            g_autoscan_enabled = 1;
+            auto_scan_in_ms = AUTO_SCAN_PERIOD_MS;
+        }
+        else
+        {
+            Protocol_Send(tag, "ERR", "ARG expected 0 or 1");
+            return;
+        }
+    }
+    Protocol_Send(tag, "OK", "autoscan=%u", (unsigned)g_autoscan_enabled);
+}
+
 /* VERSION: which build this is - see FW_VERSION. */
 static void Protocol_Cmd_Version(const char *tag, char *cursor)
 {
@@ -2013,6 +2045,10 @@ static void Protocol_Dispatch(const char *tag, char *cursor)
     else if (strcmp(cmd, "SCAN") == 0)
     {
         Protocol_Cmd_Scan(tag, cursor);
+    }
+    else if (strcmp(cmd, "AUTOSCAN") == 0)
+    {
+        Protocol_Cmd_Autoscan(tag, cursor);
     }
     else if (strcmp(cmd, "VERSION") == 0)
     {
@@ -2538,7 +2574,11 @@ int main(void)
          * holds a channel on the external monitor, because taking the crosspoint
          * away underneath it would break the measurement someone is in the middle
          * of - it will be due again next pass. */
-        if (auto_scan_in_ms > MAIN_LOOP_PERIOD_MS)
+        if (!g_autoscan_enabled)
+        {
+            auto_scan_in_ms = AUTO_SCAN_PERIOD_MS;
+        }
+        else if (auto_scan_in_ms > MAIN_LOOP_PERIOD_MS)
         {
             auto_scan_in_ms -= MAIN_LOOP_PERIOD_MS;
         }

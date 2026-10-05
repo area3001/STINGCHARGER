@@ -474,6 +474,22 @@ talking to this protocol before sending real commands.
 
 - Response: `<tag> OK PONG`.
 
+### `AUTOSCAN [0|1]` - stop or restart the minute sweeps
+
+With no argument, reports whether the unprompted sweeps run. `0` stops them, and `1`
+restarts them, with the next one a full period later. Every reset turns them back on.
+
+- Response: `<tag> OK autoscan=<0|1>`, or `<tag> ERR ARG ...` for anything but `0`/`1`.
+
+**What it is for: capacity tests.** Every sweep's presence test closes each channel onto
+the charge rail for a few milliseconds, **whether or not that channel is charging**. So
+once a minute it tops up a cell that a test is deliberately discharging, by an amount
+that has not been measured. With the sweeps stopped, a host reads cells with `MEAS`
+alone. Button presses and `SCAN` still sweep, rail pass included.
+
+While stopped, nothing refreshes the cut mask or the status LEDs, and a host that relies
+on the minute's `!MEAS` events (the web panel's voltage table) sees none.
+
 ### `VERSION` - which build this is
 
 No args. Reports the firmware version, the same value the `!READY` banner carries in
