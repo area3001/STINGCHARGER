@@ -1,12 +1,26 @@
 name: PlatformIO CI
 
+# Builds the firmware for a release tag (vX.Y.Z) and attaches it to a draft
+# release, named and described exactly as it is published next to the web
+# panel: stingcharger-X.Y.Z.bin plus firmware.json, with the SHA-256 in the
+# notes so it can be checked against the build tested on a board. The version
+# the firmware reports comes from the tag itself (firmware/version.py).
+#
+# The release stays a draft: publishing it is a deliberate step, after the
+# image has been confirmed on hardware.
+#
+# To build an existing tag again, run this workflow by hand ("Run workflow")
+# with that tag selected under "Use workflow from".
+
 on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 jobs:
   release:
+    if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -14,6 +28,9 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          # version.py reads the tags and the history of the firmware sources
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -26,20 +43,21 @@ jobs:
           pip install platformio
           pio pkg install -g -p https://github.com/Community-PIO-CH32V/platform-ch32v.git
 
-      - name: Parse Tag
-        uses: yukiakai212/publish-tag@v1
-        id: tag
-        with:
-          prefix: "v"
-
       - name: Run PlatformIO Build
         working-directory: firmware
         run: pio run -e release
-        env:
-          PLATFORMIO_BUILD_FLAGS: "-DVERSION_MAJOR=\\\"${{ steps.tag.outputs.major }}\\\" -DVERSION_MINOR=\\\"${{ steps.tag.outputs.minor }}\\\" -DVERSION_PATCH=\\\"${{ steps.tag.outputs.patch }}\\\""
+
+      - name: Name the image and write firmware.json
+        id: manifest
+        working-directory: firmware
+        run: |
+          python3 webapp/make_manifest.py .pio/build/release/firmware.bin --out publish
+          echo "version=$(python3 -c 'import json; print(json.load(open("publish/firmware.json"))["version"])')" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(python3 -c 'import json; print(json.load(open("publish/firmware.json"))["sha256"])')" >> "$GITHUB_OUTPUT"
+          test "v$(python3 -c 'import json; print(json.load(open("publish/firmware.json"))["version"])')" = "${{ github.ref_name }}" \
+            || { echo "firmware reports a different version than the tag ${{ github.ref_name }}"; exit 1; }
 
       - name: Create Release
-        id: create_release
         uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -48,4 +66,13 @@ jobs:
           name: Release ${{ github.ref_name }}
           draft: true
           prerelease: false
-          files: firmware/.pio/build/**/firmware.bin
+          body: |
+            Firmware ${{ steps.manifest.outputs.version }}.
+
+            - `stingcharger-${{ steps.manifest.outputs.version }}.bin`: flash with the web panel's "Local file" option, or with `wchisp flash`.
+            - `firmware.json`: the manifest the web panel reads when the image is published next to it.
+
+            SHA-256 of the image: `${{ steps.manifest.outputs.sha256 }}`
+          files: |
+            firmware/publish/stingcharger-*.bin
+            firmware/publish/firmware.json
