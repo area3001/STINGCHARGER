@@ -68,8 +68,14 @@ to the program connector and does **not** speak this protocol.
   manual pick is checked the same way, with a `PING` as a fallback for a browser
   that doesn't raise DTR on open. Pick the program port by mistake and you are
   told so, rather than being left looking at what seems like a dead board.
+- **Firmware version** of the connected board, beside **Connected** and in the
+  flash panel, read from the `!READY` banner's `fw=` field, or with `VERSION` if the
+  banner was missed. When the page offers published firmware (below), the panel also
+  says whether the board already runs it. A board on firmware from before version
+  reporting is shown as such.
 - **Flash firmware** over USB, with no buttons held and nothing unplugged. Pick a
-  `.bin` (`.hex` and `.elf` work too) and press **Flash**: the board is asked to
+  `.bin` (`.hex` and `.elf` work too), or use the **published firmware** (below),
+  and press **Flash**: the board is asked to
   reboot into WCH's ISP bootloader with the `BOOTLOADER` command, the image is
   written and verified, and the reset at the end brings the application firmware
   back up - after which the app reconnects itself. A write is refused unless the
@@ -135,3 +141,39 @@ to the program connector and does **not** speak this protocol.
 - **Log**: every line sent and received, plus unsolicited `!MEAS`/
   `!PANEL`/`!SCAN_DONE` events from a button-triggered channel scan on the board
   itself, shown live alongside anything the web app requested.
+
+## Publishing firmware next to the page
+
+When `index.html` is served from a website, the flash panel can offer the matching
+firmware itself, so nobody has to download a `.bin` first. It looks for
+`firmware.json` in the same folder as the page:
+
+```json
+{"file": "stingcharger-0.1.0.bin", "version": "0.1.0", "commit": "fed79c5",
+ "date": "2026-10-05", "size": 22820, "sha256": "…"}
+```
+
+The page fetches the image the manifest names, checks its size and SHA-256 **when the
+page loads**, and offers it only if both match. Any problem is shown in the panel
+before anyone presses Flash. Opened as a local file, or from a folder without a
+manifest, the option stays unavailable, and the local file picker works as before.
+
+To publish a release, from `firmware/`:
+
+```
+git tag -a v0.1.0 -m "0.1.0"      # the release's version; see VERSION in PROTOCOL.md
+pio run -e release
+python3 webapp/make_manifest.py .pio/build/release/firmware.bin --out publish/
+```
+
+Then upload `publish/firmware.json` and `publish/stingcharger-<version>.bin` next to
+`index.html`. Without a tag on the current sources, the same steps publish a development
+build, `X.Y.(Z+1)-dev+<hash>`.
+
+`make_manifest.py` refuses two cases, because the published name would then claim a
+build the image is not:
+- **uncommitted firmware sources;**
+- **an image that does not carry the version string it is about to be named after.**
+
+It names the image by the same rule `fw_version.py` uses for the version the board
+reports (both use `version.py`), which is what lets the panel compare the two.

@@ -1,1 +1,3 @@
 .pio
+publish/
+__pycache__/

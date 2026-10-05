@@ -101,6 +101,10 @@
   .flash-status.busy { color: var(--warn); }
   .flash-status.err { color: var(--err); }
   .flash-status.ok { color: var(--ok); }
+  .fw-source { display: flex; flex-direction: column; gap: 6px; margin: 10px 0 8px; font-size: 13px; }
+  .fw-source label { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .fw-source label.unavailable { color: var(--muted); }
+  .fw-meta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
   .pos { white-space: nowrap; }
   .pos-ch {
     color: var(--muted); font-size: 11px; margin-left: 6px;
@@ -267,8 +271,20 @@
       answered this protocol; but if a second board is sitting in ISP at the same
       time, the browser's device dialog cannot tell you which is which.
     </p>
+    <p id="fw-board" class="flash-note">On the board: not connected</p>
+    <div class="fw-source">
+      <label id="fw-site-label" class="unavailable">
+        <input type="radio" name="fw-source" id="fw-src-site" value="site" disabled>
+        Published firmware
+        <span id="fw-site-meta" class="fw-meta">looking for it next to this page…</span>
+      </label>
+      <label>
+        <input type="radio" name="fw-source" id="fw-src-file" value="file" checked>
+        Local file
+        <input type="file" id="fw-file" accept=".bin,.hex,.elf">
+      </label>
+    </div>
     <div class="flash-row">
-      <input type="file" id="fw-file" accept=".bin,.hex,.elf">
       <button id="btn-flash" disabled>Flash</button>
       <span id="flash-status" class="flash-status"></span>
     </div>
@@ -336,6 +352,9 @@ class StingCharger extends EventTarget {
      * caller has had a chance to attach a listener (measured at ~55 ms after
      * open), so it is latched here rather than only dispatched. */
     this.sawReady = false;
+    /* The firmware version from the banner's fw= field; null until it arrives,
+     * and stays null on firmware older than the field. */
+    this.fwVersion = null;
 
     /* Both pipe promises are kept, not discarded. A pipeTo() holds a lock on
      * port.readable/port.writable until it settles, and port.close() fails while
@@ -465,6 +484,8 @@ class StingCharger extends EventTarget {
       this.dispatchEvent(new CustomEvent('panel', { detail: { first, faults, cut } }));
     } else if (type === 'READY') {
       this.sawReady = true;
+      const fw = rest.find((f) => f.startsWith('fw='));
+      if (fw !== undefined) this.fwVersion = fw.slice(3);
       this.dispatchEvent(new Event('ready'));
     } else if (type === 'SCAN_DONE') {
       this.dispatchEvent(new Event('scandone'));
@@ -502,6 +523,7 @@ class StingCharger extends EventTarget {
   bootloader() { return this.send('BOOTLOADER'); }
   getStatus() { return this.send('STATUS'); }
   getProg() { return this.send('PROG'); }
+  getVersion() { return this.send('VERSION'); }
   setProg(on) { return this.send('PROG', [on ? 'ON' : 'OFF']); }
 }
 
@@ -564,6 +586,11 @@ const btnMeasureAll = el('btn-measure-all');
 const btnChargeStart = el('btn-charge-start');
 const btnChargeStop = el('btn-charge-stop');
 const fwFile = el('fw-file');
+const fwSrcSite = el('fw-src-site');
+const fwSrcFile = el('fw-src-file');
+const fwSiteLabel = el('fw-site-label');
+const fwSiteMeta = el('fw-site-meta');
+const fwBoard = el('fw-board');
 const btnFlash = el('btn-flash');
 const flashStatus = el('flash-status');
 const progState = el('prog-state');
@@ -1189,7 +1216,7 @@ function renderFlash() {
   const ready = !!window.WchIsp && 'usb' in navigator;
   /* Needs a connection: the board is asked to reboot into the bootloader over the
    * protocol port, which is the whole reason this needs no buttons held. */
-  btnFlash.disabled = flashBusy() || !ready || !fwFile.files?.length || !device.connected;
+  btnFlash.disabled = flashBusy() || !ready || !selectedFirmware() || !device.connected;
   if (!ready && !flashStatus.textContent) {
     setFlashStatus(
       'usb' in navigator
@@ -1198,6 +1225,111 @@ function renderFlash() {
       'err'
     );
   }
+}
+
+/* Published firmware: a manifest, firmware.json, next to this page names the
+ * image beside it and its SHA-256, so a page hosted on a website can offer the
+ * build that goes with it and nobody has to download a .bin first:
+ *
+ *   {"file": "stingcharger-0.1.0.bin", "version": "0.1.0", "commit": "fed79c5",
+ *    "date": "2026-10-05", "size": 22820, "sha256": "5c815d8f..."}
+ *
+ * make_manifest.py writes it. The image is fetched and its hash checked when the
+ * page loads, not at the click, so a bad or missing file is reported before
+ * anyone presses Flash, and the click still reaches the device chooser without
+ * an await in between (requestDevice() needs the user gesture).
+ *
+ * Opened from file://, or from a folder with no manifest, the fetch fails and
+ * the option simply stays unavailable; the local file picker works as before. */
+let siteFirmware = null; // { file: File, label: string } once fetched and verified
+
+async function sha256Hex(buf) {
+  const digest = await crypto.subtle.digest('SHA-256', buf);
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function loadSiteFirmware() {
+  try {
+    const manifestUrl = new URL('firmware.json', location.href);
+    const res = await fetch(manifestUrl, { cache: 'no-cache' });
+    if (!res.ok) throw new Error('no firmware.json next to this page');
+    const m = await res.json();
+    if (!m.file || !/^[0-9a-f]{64}$/i.test(m.sha256 || '')) {
+      throw new Error('firmware.json lacks a file name or a SHA-256');
+    }
+    const binRes = await fetch(new URL(m.file, manifestUrl), { cache: 'no-cache' });
+    if (!binRes.ok) throw new Error(`${m.file} is listed but could not be fetched (${binRes.status})`);
+    const buf = await binRes.arrayBuffer();
+    if (m.size && buf.byteLength !== m.size) {
+      throw new Error(`${m.file} is ${buf.byteLength} bytes, the manifest says ${m.size}`);
+    }
+    const hash = await sha256Hex(buf);
+    if (hash !== m.sha256.toLowerCase()) {
+      throw new Error(`${m.file} does not match the SHA-256 in firmware.json`);
+    }
+    const label = [m.date, `${buf.byteLength} bytes`].filter(Boolean).join(', ');
+    siteFirmware = { file: new File([buf], m.file), label, version: m.version || null };
+    fwSiteMeta.textContent = `${m.version ?? m.file} (${label}), SHA-256 checked`;
+    fwSiteLabel.classList.remove('unavailable');
+    fwSrcSite.disabled = false;
+    fwSrcSite.checked = true;
+    renderVersion();
+  } catch (err) {
+    siteFirmware = null;
+    fwSiteMeta.textContent =
+      location.protocol === 'file:' ? 'not available when the page is opened as a local file' : err.message;
+    fwSrcSite.disabled = true;
+    fwSrcFile.checked = true;
+  }
+  renderFlash();
+}
+
+/* The board's firmware version: from the !READY banner if it carried one, else
+ * asked with VERSION. Firmware from before either existed answers VERSION with
+ * an error, which is reported as such rather than as a failure. */
+let boardVersion = null; // null = not known (not connected); 'old' = predates versioning
+
+async function refreshVersion() {
+  if (device.fwVersion) {
+    boardVersion = device.fwVersion;
+  } else {
+    try {
+      const fw = (await device.getVersion()).find((f) => f.startsWith('fw='));
+      boardVersion = fw === undefined ? 'old' : fw.slice(3);
+    } catch {
+      boardVersion = 'old';
+    }
+  }
+  if (boardVersion !== 'old') logLine('event', `Firmware on the board: ${boardVersion}`);
+  renderVersion();
+}
+
+function renderVersion() {
+  const connected = device.connected && boardVersion !== null;
+  connLabel.textContent = !device.connected
+    ? 'Disconnected'
+    : connected && boardVersion !== 'old' ? `Connected, firmware ${boardVersion}` : 'Connected';
+  if (!connected) {
+    fwBoard.textContent = 'On the board: not connected';
+    return;
+  }
+  if (boardVersion === 'old') {
+    fwBoard.textContent = 'On the board: a build from before version reporting' +
+      (siteFirmware ? ', so older than the published one' : '');
+    return;
+  }
+  let compare = '';
+  if (siteFirmware?.version) {
+    compare = boardVersion === siteFirmware.version
+      ? ' — the same as the published firmware'
+      : ` — the published firmware is ${siteFirmware.version}`;
+  }
+  fwBoard.textContent = `On the board: ${boardVersion}${compare}`;
+}
+
+function selectedFirmware() {
+  if (fwSrcSite.checked) return siteFirmware?.file ?? null;
+  return fwFile.files?.[0] ?? null;
 }
 
 function setFlashStatus(text, kind = '') {
@@ -1217,7 +1349,7 @@ async function enterBootloader() {
 }
 
 btnFlash.addEventListener('click', async () => {
-  const file = fwFile.files?.[0];
+  const file = selectedFirmware();
   if (!file) return;
 
   /* Called before anything is awaited, so the click that got us here still counts
@@ -1302,6 +1434,7 @@ btnFlash.addEventListener('click', async () => {
       setConnected(true);
       logLine('event', 'Reconnected');
       await refreshProg();
+      await refreshVersion();
     } else {
       logLine('event', 'Press Connect once the board is back.');
     }
@@ -1312,13 +1445,26 @@ btnFlash.addEventListener('click', async () => {
 });
 
 fwFile.addEventListener('change', () => {
+  /* Picking a file means flashing that file. */
+  if (fwFile.files?.length) fwSrcFile.checked = true;
   setFlashStatus('');
   renderFlash();
 });
 
+for (const radio of [fwSrcSite, fwSrcFile]) {
+  radio.addEventListener('change', () => {
+    setFlashStatus('');
+    renderFlash();
+  });
+}
+
 function setConnected(connected) {
   connDot.className = 'dot' + (connected ? ' connected' : '');
   connLabel.textContent = connected ? 'Connected' : 'Disconnected';
+  /* The version is kept across a disconnect, because a PROG switch or a flash
+   * reconnects to the same board; every connect path asks again anyway. */
+  if (connected) renderVersion();
+  else fwBoard.textContent = 'On the board: not connected';
   btnConnect.disabled = connected;
   btnDisconnect.disabled = !connected;
   btnPing.disabled = !connected;
@@ -1363,6 +1509,7 @@ btnConnect.addEventListener('click', async () => {
       logLine('event', 'Connected (found the device without the port chooser)');
       await refreshStatus();
       await refreshProg();
+      await refreshVersion();
       return;
     }
   }
@@ -1406,6 +1553,7 @@ btnConnect.addEventListener('click', async () => {
     logLine('event', 'Connected');
     await refreshStatus();
     await refreshProg();
+    await refreshVersion();
   } catch (err) {
     setConnected(false);
     logLine('err', 'Connect failed: ' + err.message);
@@ -1421,6 +1569,7 @@ btnDisconnect.addEventListener('click', async () => {
 buildRows();
 setConnected(false);
 renderFlash();
+loadSiteFirmware();
 </script>
 </body>
 </html>
