@@ -143,6 +143,8 @@
   input:disabled + .slider { opacity: .4; cursor: not-allowed; }
 
   .actions-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  .sweep-age { align-self: center; margin-left: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .sweep-age.stale { color: var(--err); }
 
   #log {
     height: 320px;
@@ -220,6 +222,7 @@
         <button id="btn-measure-all" disabled>Measure all</button>
         <button id="btn-charge-start" disabled>Start charging selected</button>
         <button id="btn-charge-stop" disabled>Stop charging selected</button>
+        <span id="sweep-age" class="sweep-age">No readings yet</span>
       </div>
       <table>
         <thead>
@@ -532,6 +535,22 @@ let cutMask = 0;
  * that carries the mask, so the first scan after connecting would otherwise
  * print numbers for channels it is about to call cut. */
 const lastMv = new Array(NUM_CHANNELS).fill(null);
+/* When the voltages were last read as a set, so a reader can tell a fresh column
+ * from one that stopped updating. The device sweeps every minute by itself and
+ * the page shows each sweep as it arrives, but a number looks equally current
+ * whether it is ten seconds old or ten minutes. Null until the first sweep.
+ *
+ * The sweep the device replays straight after !READY is its cached last one, up
+ * to a minute old and measured before we were listening, so it is labelled as
+ * such rather than stamped with the time it happened to arrive. */
+let lastSweepAt = null;
+let lastSweepCached = false;
+/* When !READY arrived. The replay follows it in the same breath; a device that
+ * has not swept since reset sends none, so only a sweep that completes within
+ * REPLAY_WINDOW_MS of the banner counts as the replay - not simply the first one. */
+let readyAt = null;
+const REPLAY_WINDOW_MS = 1500;
+const SWEEP_PERIOD_S = 60;
 let monitorChannel = null;
 
 const el = (id) => document.getElementById(id);
@@ -588,7 +607,10 @@ device.addEventListener('panel', (e) => {
   renderSheet(e.detail.first, e.detail.faults);
   renderChannelStates();
 });
+device.addEventListener('ready', () => { readyAt = Date.now(); });
 device.addEventListener('scandone', () => {
+  noteSweep(readyAt !== null && Date.now() - readyAt < REPLAY_WINDOW_MS);
+  readyAt = null;
   /* The button-triggered scan ends by reconnecting the channels configured to
    * charge, which leaves chargeMask as it was but drops any monitor
    * connection - see Mux_Connect_Charger() in src/main.c. */
@@ -599,6 +621,34 @@ device.addEventListener('scandone', () => {
    * not assert which one it was. */
   logLine('event', 'Channel sweep complete');
 });
+
+function noteSweep(cached) {
+  lastSweepAt = Date.now();
+  lastSweepCached = cached;
+  renderSweepAge();
+}
+
+/* Two missed sweeps before calling it stale: one can slip legitimately, since the
+ * device defers its sweep while a channel is on the external monitor. */
+function renderSweepAge() {
+  const span = el('sweep-age');
+  if (lastSweepAt === null) {
+    span.textContent = device.connected ? 'Waiting for the first sweep' : 'No readings yet';
+    span.className = 'sweep-age';
+    return;
+  }
+  const at = new Date(lastSweepAt).toLocaleTimeString([], { hour12: false });
+  const ageS = Math.round((Date.now() - lastSweepAt) / 1000);
+  const stale = device.connected && ageS > 2 * SWEEP_PERIOD_S + 5 && monitorChannel === null;
+  span.textContent = lastSweepCached
+    ? `Last sweep: from before connecting (received ${at})`
+    : `Last sweep: ${at} (${ageS} s ago)`;
+  span.className = 'sweep-age' + (stale ? ' stale' : '');
+  span.title = lastSweepCached
+    ? 'The device replays its last sweep when a host connects; it was measured up to a minute earlier. The next one is a live reading.'
+    : 'The device sweeps every tag about once a minute on its own; each sweep updates the table as it arrives.';
+}
+setInterval(renderSweepAge, 1000);
 
 function mvClass(mv) {
   if (mv == null) return 'unknown';
@@ -830,6 +880,7 @@ btnMeasureAll.addEventListener('click', async () => {
     }
     const { first, faults } = panelLayout(mvs);
     renderSheet(first, faults);
+    noteSweep(false);
   } catch (err) {
     logLine('err', err.message);
   } finally {
@@ -1278,6 +1329,8 @@ function setConnected(connected) {
     chargeMask = (1 << NUM_CHANNELS) - 1;
     cutMask = 0;
     lastMv.fill(null);
+    lastSweepAt = null;
+    readyAt = null;
     monitorChannel = null;
     pingResult.textContent = '';
     /* Kept across a PROG switch: the device doesn't reset, and the switch is

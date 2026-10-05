@@ -478,8 +478,20 @@ talking to this protocol before sending real commands.
 
 Sent by the device on its own, never in response to a request - always
 prefixed with `!` so a host can tell them apart from command responses on
-the same stream. Currently only the button-triggered channel scan
-(`Run_Channel_Scan()` in `main.c`) produces these:
+the same stream. They come from the channel sweep (`Run_Channel_Scan()` in
+`main.c`), whatever started it:
+
+- the device's own timer, about once a minute (`AUTO_SCAN_PERIOD_MS`), deferred while
+  a channel is on the external monitor;
+- the user button;
+- the `SCAN` command;
+- a **replay** of the last sweep's cached results, sent straight after `!READY`
+  each time a host opens the port (`Protocol_Report_Cached_State()`). These are up
+  to one sweep period old, not a fresh measurement.
+
+All four produce the same lines, so a host cannot tell them apart from the
+lines alone. A host that cares about freshness treats the sweep following
+`!READY` as the replay and the next one as the first live reading.
 
 ```
 !MEAS <ch> <mv> beacon=<n>
