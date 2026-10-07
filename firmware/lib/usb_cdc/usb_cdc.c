@@ -295,6 +295,11 @@ uint8_t USB_CDC_IsOpen(uint8_t instance)
     return USBFS_DevConfig != 0;
 }
 
+uint8_t USB_CDC_HostActive(void)
+{
+    return (USBFS_DevConfig != 0 && !(USBFSD->MIS_ST & USBFS_UMS_SUSPEND)) ? 1 : 0;
+}
+
 uint16_t USB_CDC_Write(uint8_t instance, const uint8_t *buf, uint16_t len)
 {
     usb_cdc_port_t *port = &usb_cdc_ports[instance];

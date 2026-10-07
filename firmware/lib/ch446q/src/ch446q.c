@@ -30,6 +30,18 @@ static const unsigned char PIOC_CH446Q_CODE[] =
 
 #endif
 
+void Ch446q_HoldReset(void)
+{
+    GPIO_InitTypeDef GPIO_InitStructure = {0};
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_Out_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_InitStructure.GPIO_Pin = MUX_RST_PIN;
+    GPIO_Init(MUX_RST_PORT, &GPIO_InitStructure);
+    GPIO_WriteBit(MUX_RST_PORT, MUX_RST_PIN, Bit_SET); /* active high: all switches off */
+}
+
 void Ch446q_Init(void)
 {
     GPIO_InitTypeDef GPIO_InitStructure = {0};

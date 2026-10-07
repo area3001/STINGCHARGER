@@ -278,7 +278,8 @@ main-loop pass so a host's `CHARGE` or `MONITOR` shows immediately:
 |-|-|
 | blue | connected to the charger output (`Y0`) |
 | purple | connected to the external monitor (`MONITOR`), so off the charger |
-| off | not charging - excluded with `CHARGE <mask> 0`, or cut |
+| purple, one LED | kept off the charger by `EXCLUDE`, until restart or stored (see PROTOCOL.md) |
+| off | not charging - switched off with `CHARGE <mask> 0`, or cut |
 
 "Charging" here means connected to the charger, which is all the board can
 know: there is no current sense, so a full cell on the rail looks the same as

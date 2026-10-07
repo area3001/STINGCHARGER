@@ -112,6 +112,11 @@ uint16_t USB_CDC_Available(uint8_t instance);
  * per-instance DTR tracking. */
 uint8_t USB_CDC_IsOpen(uint8_t instance);
 
+/* True while a USB host - a computer - has configured the device and the bus is
+ * not suspended. A power bank or a wall charger supplies VBUS but never
+ * configures anything, so this is false on those, and on the battery alone. */
+uint8_t USB_CDC_HostActive(void);
+
 /* -----------------------------------------------------------------------
  * Internal: called only by usbfs_device.c's USBFS_IRQHandler()/init code.
  * -----------------------------------------------------------------------

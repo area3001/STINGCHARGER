@@ -30,6 +30,10 @@ extern "C" {
 
 /* Configures MUX.RST/MUX.STB and MUX.DAT/MUX.CS-CK (PC18/PC19), and starts
  * the PIOC core if that's the selected backend. Call once at startup. */
+/* Drive RST (PA1) high and keep it there, so every switch is off, without touching
+ * the debug pins. For the first instructions of main(), before the debugger window
+ * that delays Ch446q_Init(); Ch446q_Init() releases it. */
+void Ch446q_HoldReset(void);
 void Ch446q_Init(void);
 
 /* Blocking: shifts one address+data word into the CH446Q (x: 0-15, y: 0-7,

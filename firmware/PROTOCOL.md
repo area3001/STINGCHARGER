@@ -474,6 +474,53 @@ talking to this protocol before sending real commands.
 
 - Response: `<tag> OK PONG`.
 
+### `EXCLUDE [<mask>] [SAVE]` - keep channels off the charger
+
+Firmware before 0.3.0 answers it with `ERR`.
+
+| Command | Effect |
+|---|---|
+| `EXCLUDE` | report the mask in force and the stored one |
+| `EXCLUDE <mask>` | apply a hex channel mask (`000`-`3FF`) until the next reset |
+| `EXCLUDE <mask> SAVE` | apply it **and** store it, so it is back at power-up |
+| `EXCLUDE SAVE` | store the mask in force |
+| `EXCLUDE 000 SAVE` | clear both |
+
+- Response: `<tag> OK exclude=<mask> stored=<mask>`, `<tag> ERR ARG ...` for a bad
+  argument, or `<tag> ERR FLASH ...` if it could not be stored. On an error nothing
+  changes.
+
+**How it differs from `CHARGE <mask> 0`:**
+- **It wins over `CHARGE`:** a later `CHARGE ... 1` does not put an excluded channel back
+  on.
+- **It can be stored:** `SAVE` writes it to the last 256-byte page of flash, which the
+  linker keeps out of the program.
+
+The stored form is meant for a cell found bad on a sheet that stays on this charger
+until its tags are used. An excluded channel is still measured and still swept, but a
+sweep's presence test, which otherwise touches every channel to the charge rail, skips
+it and counts it as present. Otherwise each start-up scan would top up a nearly empty
+excluded cell by about 0.5 V.
+
+Each excluded channel shows **one purple LED**. Through the orange sheet every colour is
+already in use, so it differs from the monitor, which lights all three, by being one LED.
+It is there so a stored exclusion is not left in place by accident for the next sheet.
+
+Checked on a board (7 Oct 2026) with three dead cells on channels 7-9, `EXCLUDE 380`:
+- **Charging stops at once:** the excluded cells fell steadily while the others held
+  2.67 V. Clearing it made them jump to 2.3 V within 10 s.
+- **Without `SAVE` it lasts until a reset,** and the stored mask is what comes back.
+- **A stored mask holds across a reset and a full power cycle** with SW3, and the
+  excluded cells get no charge at start-up, because the mask is read before the charger
+  is first connected. Start-up scans no longer move them.
+- **It holds across a re-flash with `wchisp`,** which erases only the pages the program
+  needs.
+- **Bad arguments are refused:** `400`, `zz` and an unknown word were rejected, and
+  nothing changed.
+
+Not yet checked: a re-flash from the web panel, whose flasher may erase more than
+`wchisp` does.
+
 ### `AUTOSCAN [0|1]` - stop or restart the minute sweeps
 
 With no argument, reports whether the unprompted sweeps run. `0` stops them, and `1`
@@ -489,6 +536,21 @@ alone. Button presses and `SCAN` still sweep, rail pass included.
 
 While stopped, nothing refreshes the cut mask or the status LEDs, and a host that relies
 on the minute's `!MEAS` events (the web panel's voltage table) sees none.
+
+### `POWER` - what the board knows about its supply
+
+No args.
+
+- Response: `<tag> OK host=<0|1> dload=<0|1>`.
+
+**`host`:** a computer has configured the USB device, and the bus is not suspended. A
+power bank, a wall charger and the board's own 18650 all read `host=0`, because VBUS is
+not wired to any pin, so the board cannot tell them apart.
+
+**`dload`:** the dummy load is on. It is on while any channel charges, **unless a
+computer is connected**: a computer does not switch itself off at low load, so the 53 mA
+would be wasted. On a power bank it stays on as before. On the 18650 alone it also stays
+on, wastefully, until the hardware can sense VBUS.
 
 ### `VERSION` - which build this is
 

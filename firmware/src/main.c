@@ -190,6 +190,7 @@
  * A load that is on for five seconds and off for five is off for half the time,
  * and a bank only has to notice once. So it follows the charge state. */
 static void Dummy_Load_Update(void);
+static uint8_t Dummy_Load_Wanted(void);
 
 /* Battery voltage window used to pick a channel LED color/VU level: the
  * ITEN PWY0150S/0250S/1500S cells (Datasheets/ITEN Battery/) all spec a
@@ -381,6 +382,15 @@ static uint16_t g_charge_mask = (1u << NUM_CHANNELS) - 1;
  * recomputed by every scan. */
 static uint16_t g_cut_mask = 0;
 
+/* Channels a person has told the board not to charge - see EXCLUDE in PROTOCOL.md.
+ * It overrides g_charge_mask: a later CHARGE ... 1 does not put an excluded channel
+ * back on. By default it lasts until the next reset; "EXCLUDE ... SAVE" also stores
+ * it in flash (Settings_*), so it is back at power-up - for a cell found bad on a
+ * sheet that stays on this charger until its tags are used up. The channel LEDs
+ * show it, so a stored one is not left on by accident for the next sheet. */
+static uint16_t g_exclude_mask = 0;
+static uint16_t g_exclude_stored = 0; /* what the flash record holds - see Settings_* */
+
 /* What the last scan found, kept so the idle display can tell "on the rail with
  * a cell in it" from "on the rail with nothing in it". Run_Channel_Scan()
  * computed this and threw it away, so every channel the charge mask selected
@@ -408,7 +418,8 @@ static uint16_t g_panel_faults = 0;
  * a beacon number is comparable across them where a channel number is not. */
 #define CHANNEL_BEACON(ch) ((ch) + 1)
 
-#define CHANNEL_CHARGES(ch) ((((g_charge_mask & (uint16_t)~g_cut_mask) >> (ch)) & 1u) != 0)
+#define CHARGING_MASK() ((uint16_t)(g_charge_mask & (uint16_t)~g_cut_mask & (uint16_t)~g_exclude_mask))
+#define CHANNEL_CHARGES(ch) (((CHARGING_MASK() >> (ch)) & 1u) != 0)
 
 /* Channel currently connected to the external-monitor header (Y7,
  * EXT_MON), or -1 if none - see Protocol_Cmd_Monitor(). Only one channel
@@ -617,6 +628,7 @@ static void Set_Channel_Fault(uint8_t channel)
  *   blue, three  - on the charge rail with a cell in the slot
  *   blue, one    - on the rail, but no scan has run, so the slot is unconfirmed
  *   purple       - on the external monitor, so off the rail (see MONITOR)
+ *   purple, one  - kept off the rail by EXCLUDE
  *   off          - not charging, or charging an empty slot
  *
  * Needs its own colours: red, yellow and green belong to the VU meter and the
@@ -632,6 +644,17 @@ static void Set_Channel_Charge_Status(void)
         if (g_monitor_channel == (int8_t)channel)
         {
             color = (ws2812b_color_t){.g = 0x00, .r = 0x08, .b = 0x10}; /* purple: monitored */
+        }
+        else if (g_exclude_mask & (1u << channel))
+        {
+            /* One purple LED: excluded by EXCLUDE. Seen through the orange sheet
+             * every colour is already taken - red/yellow/green by the VU meter,
+             * blue by charging, purple by the monitor - and a new one does not
+             * survive the filter (dim white read as orange, cyan as green), so this
+             * differs from the monitor by lighting one LED rather than three.
+             * Chosen on a board with a sheet over it. */
+            color = (ws2812b_color_t){.g = 0x00, .r = 0x08, .b = 0x10};
+            lit = 1;
         }
         else if (CHANNEL_CHARGES(channel))
         {
@@ -1825,6 +1848,125 @@ static void Protocol_Cmd_Scan(const char *tag, char *cursor)
     USB_CDC_Poll();
 }
 
+static void Mux_Connect_Charger(void);
+
+/* -----------------------------------------------------------------------
+ * Settings kept across power cycles: the last 256-byte flash page
+ * -----------------------------------------------------------------------
+ *
+ * The CH32X035 has no EEPROM. Its code flash is 62K in 256-byte pages, rated for
+ * at least 100K erase cycles at 70 C (datasheet Table 3-12), and the firmware uses
+ * well under half of it. The last page is kept out of the program by the linker
+ * script (FLASH LENGTH is 62K - 256) and holds one record. It is written only when
+ * a value actually changes, so wear is not a concern.
+ *
+ * The record carries a magic word and an inverted copy of the mask: an erased page
+ * (all ones), or one left half-written by a power cut, fails the check and reads
+ * as "nothing excluded" rather than as "exclude everything". */
+#define SETTINGS_ADDR   (FLASH_BASE + 0xF800u - 0x100u)
+#define SETTINGS_MAGIC  (0x31584353u) /* "SCX1" */
+
+typedef struct
+{
+    uint32_t magic;
+    uint16_t exclude;
+    uint16_t exclude_inv;
+    uint32_t pad[62];
+} settings_page_t;
+
+_Static_assert(sizeof(settings_page_t) == 256, "the settings record must fill one flash page");
+
+static void Settings_Load(void)
+{
+    const settings_page_t *p = (const settings_page_t *)SETTINGS_ADDR;
+
+    if (p->magic == SETTINGS_MAGIC && (uint16_t)~p->exclude == p->exclude_inv)
+    {
+        g_exclude_stored = (uint16_t)(p->exclude & ((1u << NUM_CHANNELS) - 1u));
+    }
+    else
+    {
+        g_exclude_stored = 0;
+    }
+    g_exclude_mask = g_exclude_stored;
+}
+
+/* -> 1 when the page now holds `exclude`, 0 when erasing or writing failed. */
+static uint8_t Settings_Save_Exclude(uint16_t exclude)
+{
+    static settings_page_t rec;
+
+    memset(&rec, 0xFF, sizeof(rec));
+    rec.magic = SETTINGS_MAGIC;
+    rec.exclude = exclude;
+    rec.exclude_inv = (uint16_t)~exclude;
+
+    if (FLASH_ROM_ERASE(SETTINGS_ADDR, sizeof(rec)) != FLASH_COMPLETE)
+    {
+        return 0;
+    }
+    if (FLASH_ROM_WRITE(SETTINGS_ADDR, (uint32_t *)&rec, sizeof(rec)) != FLASH_COMPLETE)
+    {
+        return 0;
+    }
+    return ((const settings_page_t *)SETTINGS_ADDR)->exclude == exclude ? 1 : 0;
+}
+
+/* EXCLUDE [<mask>] [SAVE]: report or set the channels never to charge - see
+ * g_exclude_mask. A mask alone applies until the next reset; SAVE also stores it,
+ * so it comes back at power-up. "EXCLUDE SAVE" stores the mask in force, and
+ * "EXCLUDE 000 SAVE" clears the stored one. The charger connections are redone at
+ * once, so an excluded channel comes off the rail without waiting for a scan. */
+static void Protocol_Cmd_Exclude(const char *tag, char *cursor)
+{
+    char *arg = Protocol_Next_Token(&cursor);
+    uint16_t mask = g_exclude_mask;
+    uint8_t save = 0;
+
+    if (arg != NULL && strcmp(arg, "SAVE") != 0)
+    {
+        char *end = NULL;
+        unsigned long m = strtoul(arg, &end, 16);
+
+        if (end == arg || *end != '\0' || m > ((1u << NUM_CHANNELS) - 1u))
+        {
+            Protocol_Send(tag, "ERR", "ARG expected a hex channel mask 000-3FF");
+            return;
+        }
+        mask = (uint16_t)m;
+        arg = Protocol_Next_Token(&cursor);
+    }
+    if (arg != NULL)
+    {
+        if (strcmp(arg, "SAVE") != 0)
+        {
+            Protocol_Send(tag, "ERR", "ARG expected EXCLUDE [<mask>] [SAVE]");
+            return;
+        }
+        save = 1;
+    }
+
+    if (save && mask != g_exclude_stored)
+    {
+        if (!Settings_Save_Exclude(mask))
+        {
+            Protocol_Send(tag, "ERR", "FLASH could not store the mask; nothing changed");
+            return;
+        }
+        g_exclude_stored = mask;
+    }
+    if (mask != g_exclude_mask)
+    {
+        g_exclude_mask = mask;
+        if (g_monitor_channel < 0)
+        {
+            Mux_Connect_Charger();
+        }
+        Dummy_Load_Update();
+    }
+    Protocol_Send(tag, "OK", "exclude=%03X stored=%03X", (unsigned)g_exclude_mask, (unsigned)g_exclude_stored);
+}
+
 /* AUTOSCAN [0|1]: report, stop or restart the unprompted minute sweeps - see
  * g_autoscan_enabled. Restarting waits a full period before the next sweep. */
 static void Protocol_Cmd_Autoscan(const char *tag, char *cursor)
@@ -1849,6 +1991,15 @@ static void Protocol_Cmd_Autoscan(const char *tag, char *cursor)
         }
     }
     Protocol_Send(tag, "OK", "autoscan=%u", (unsigned)g_autoscan_enabled);
+}
+
+/* POWER: what the board knows about its supply - whether a computer has
+ * configured the USB device, and whether the dummy load is on. */
+static void Protocol_Cmd_Power(const char *tag, char *cursor)
+{
+    (void)cursor;
+    Protocol_Send(tag, "OK", "host=%u dload=%u", (unsigned)USB_CDC_HostActive(),
+                  (unsigned)Dummy_Load_Wanted());
 }
 
 /* VERSION: which build this is - see FW_VERSION. */
@@ -2046,9 +2197,17 @@ static void Protocol_Dispatch(const char *tag, char *cursor)
     {
         Protocol_Cmd_Scan(tag, cursor);
     }
+    else if (strcmp(cmd, "EXCLUDE") == 0)
+    {
+        Protocol_Cmd_Exclude(tag, cursor);
+    }
     else if (strcmp(cmd, "AUTOSCAN") == 0)
     {
         Protocol_Cmd_Autoscan(tag, cursor);
+    }
+    else if (strcmp(cmd, "POWER") == 0)
+    {
+        Protocol_Cmd_Power(tag, cursor);
     }
     else if (strcmp(cmd, "VERSION") == 0)
     {
@@ -2323,11 +2482,21 @@ static void Scan_Channel(uint8_t channel)
  * This is an unconditional "charge everything" - the CH446Q reset it starts
  * with also drops any host-protocol MONITOR connection, so it resets
  * g_charge_mask/g_monitor_channel (see PROTOCOL.md) to match. */
-/* On whenever any channel is charging, off otherwise - the ~53 mA is worth
- * spending only while there is something to protect. */
+/* On while any channel is charging and no computer is connected; off otherwise.
+ * The ~53 mA is worth spending only while there is something to protect, and only
+ * on a supply that might switch itself off: a computer that has configured the
+ * USB device does not. A power bank, a wall charger and the board's own 18650 all
+ * look the same from here - VBUS is not wired to any pin - so on the 18650 alone
+ * the load still runs, wastefully (DESIGN-REVIEW item 8). Re-asserted every few
+ * seconds by TIM3_IRQHandler(), which is also what notices a host coming or going. */
+static uint8_t Dummy_Load_Wanted(void)
+{
+    return (CHARGING_MASK() && !USB_CDC_HostActive()) ? 1 : 0;
+}
+
 static void Dummy_Load_Update(void)
 {
-    GPIO_WriteBit(DUMMY_LOAD_PORT, DUMMY_LOAD_PIN, (g_charge_mask & (uint16_t)~g_cut_mask) ? Bit_SET : Bit_RESET);
+    GPIO_WriteBit(DUMMY_LOAD_PORT, DUMMY_LOAD_PIN, Dummy_Load_Wanted() ? Bit_SET : Bit_RESET);
 }
 
 static void Mux_Connect_Charger(void)
@@ -2376,6 +2545,15 @@ static uint16_t Rail_Pass(uint16_t node[NUM_CHANNELS])
 
     for (uint8_t channel = 0; channel < NUM_CHANNELS; channel++)
     {
+        /* An excluded channel never touches the charge rail, not even for these few
+         * milliseconds: on a nearly empty cell each touch shows as a jump of tenths of
+         * a volt. It is on the sheet by definition, so it reads as fully pulled down,
+         * i.e. present. */
+        if (g_exclude_mask & (1u << channel))
+        {
+            node[channel] = 0;
+            continue;
+        }
         Ch446q_Write(CHANNEL_X(channel), MUX_Y_CHARGER, 1);
         Ch446q_Write(CHANNEL_X(channel), MUX_Y_BAT_MON, 1);
         Delay_Ms(MUX_SETTLE_MS);
@@ -2526,6 +2704,14 @@ int main(void)
     SystemCoreClockUpdate();
     Delay_Init();
 
+    /* Hold the mux in reset from the first instructions on. The CH446Q's latches
+     * have no stated power-up state and clear only on RST (active high), and the
+     * debugger window below keeps Ch446q_Init() back for a second - so without
+     * this, whatever the latches came up with stays connected for that second,
+     * with cells on its X pins (DESIGN-REVIEW item 10). PA1 is not a debug pin, so
+     * driving it now costs the debugger nothing; Ch446q_Init() releases it. */
+    Ch446q_HoldReset();
+
     /* 1-second window for the SWD debugger to attach before Ch446q_Init()
      * disables the DIO/DCK debug interface to reclaim PC18/PC19. */
     Delay_Ms(1000);
@@ -2538,6 +2724,7 @@ int main(void)
     Ch446q_Init();         /* claims PA1/PA2 (RST/STB) and PC18/PC19 (DAT/CS-CK), see ch446q.h for which backend */
     Bat_Mon_ADC_Init();             /* before the probe, which reads it */
     g_drain_fitted = Drain_Probe(NULL, NULL); /* before charging: it clears the array */
+    Settings_Load();                /* before charging, so an excluded channel is never connected */
     Mux_Connect_Charger();          /* charge every connected cell by default until the first scan */
     USB_CDC_Init();
 
