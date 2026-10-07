@@ -17,6 +17,7 @@
     --accent-text: #ffffff;
     --ok: #15803d;
     --warn: #b45309;
+    --excl: #7c3aed;
     --err: #b91c1c;
     --row-alt: #fafbfc;
   }
@@ -31,6 +32,7 @@
       --accent-text: #0b1220;
       --ok: #4ade80;
       --warn: #fbbf24;
+      --excl: #a78bfa;
       --err: #f87171;
       --row-alt: #20242a;
     }
@@ -54,7 +56,7 @@
     align-items: start;
   }
   @media (max-width: 860px) {
-    .layout { grid-template-columns: 1fr; }
+    .layout { grid-template-columns: minmax(0, 1fr); }
   }
 
   .panel {
@@ -121,13 +123,31 @@
   .sheet.cut { text-decoration: line-through; }
   .sheet.fault { color: var(--err); font-weight: 600; }
 
-  .status { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+  .status { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; white-space: nowrap; }
   .status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
   .status.charging { color: var(--ok); }
   .status.charging::before { background: var(--ok); }
   .status.monitoring { color: var(--accent); }
   .status.monitoring::before { background: var(--accent); }
   .status.idle { color: var(--muted); }
+  .status.excluded { color: var(--excl); }
+  .status.excluded::before { background: var(--excl); }
+
+  /* EXCLUDE: purple throughout, the colour of the board's own LED for it. */
+  .excl-banner, .excl-confirm {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    font-size: 12px; border: 1px solid var(--excl); border-radius: 6px;
+    padding: 8px 10px; margin-bottom: 10px;
+    background: color-mix(in srgb, var(--excl) 10%, var(--panel));
+  }
+  .excl-banner[hidden], .excl-confirm[hidden] { display: none; }
+  .excl-confirm .excl-text { flex: 1 1 260px; }
+  .excl-confirm .excl-hint { display: block; color: var(--muted); margin-top: 2px; }
+  .excl-banner .excl-text { flex: 1 1 260px; }
+  #excl-confirm-buttons { display: flex; gap: 6px; flex-wrap: wrap; }
+  table.no-exclude .col-excl { display: none; }
+  /* On a phone the table is wider than the screen: scroll it, not the page. */
+  .table-scroll { overflow-x: auto; }
 
   .note {
     font-size: 12px; color: var(--muted); background: var(--row-alt);
@@ -229,7 +249,16 @@
         <button id="btn-charge-stop" disabled>Stop charging selected</button>
         <span id="sweep-age" class="sweep-age">No readings yet</span>
       </div>
-      <table>
+      <div id="excl-banner" class="excl-banner" hidden>
+        <span id="excl-banner-text" class="excl-text"></span>
+        <button class="small" id="btn-excl-clear">Clear stored…</button>
+      </div>
+      <div id="excl-confirm" class="excl-confirm" hidden>
+        <span class="excl-text"><span id="excl-confirm-text"></span><span id="excl-confirm-hint" class="excl-hint"></span></span>
+        <span id="excl-confirm-buttons"></span>
+      </div>
+      <div class="table-scroll">
+      <table id="tags-table" class="no-exclude">
         <thead>
           <tr>
             <th><input type="checkbox" id="sel-all" title="Select or deselect every tag"></th>
@@ -240,10 +269,12 @@
             <th></th>
             <th>Enable</th>
             <th>Monitor</th>
+            <th class="col-excl" title="Keep a tag off the charger, until the board restarts or for good">Charger</th>
           </tr>
         </thead>
         <tbody id="channel-rows"></tbody>
       </table>
+      </div>
     </div>
   </div>
 
@@ -761,6 +792,7 @@ function buildRows() {
         </label>
       </td>
       <td><button class="small" id="mon-${ch}" data-ch="${ch}" data-action="monitor">Connect</button></td>
+      <td class="col-excl"><button class="small" id="excl-${ch}" data-ch="${ch}" data-action="exclude">Exclude…</button></td>
     `;
     rowsEl.appendChild(tr);
   }
@@ -805,6 +837,8 @@ async function onRowAction(e) {
       await device.setEnable(ch, target.checked);
     } else if (action === 'monitor' && e.type === 'click') {
       await toggleMonitor(ch);
+    } else if (action === 'exclude' && e.type === 'click') {
+      askExclude(ch);
     }
   } catch (err) {
     logLine('err', err.message);
@@ -890,13 +924,30 @@ function renderChannelStates() {
   for (let ch = 0; ch < NUM_CHANNELS; ch++) {
     const isMonitored = ch === monitorChannel;
     const isCut = (cutMask & (1 << ch)) !== 0;
-    const isCharging = !isMonitored && !isCut && (chargeMask & (1 << ch)) !== 0;
+    const isExcluded = (excludeMask & (1 << ch)) !== 0;
+    const isStored = (excludeStored & (1 << ch)) !== 0;
+    const isCharging = !isMonitored && !isCut && !isExcluded && (chargeMask & (1 << ch)) !== 0;
 
     renderVoltage(ch);
 
     const status = el('status-' + ch);
-    status.textContent = isMonitored ? 'Monitoring' : isCharging ? 'Charging' : isCut ? 'Idle (cut)' : 'Idle';
-    status.className = 'status ' + (isMonitored ? 'monitoring' : isCharging ? 'charging' : 'idle');
+    /* Stored but not in force: a stored tag let back on until the next restart. */
+    const offAfterRestart = isStored && !isExcluded;
+    status.textContent = (isMonitored ? 'Monitoring'
+      : isExcluded ? (isStored ? 'Excluded (stored)' : 'Excluded')
+      : isCharging ? 'Charging' : isCut ? 'Idle (cut)' : 'Idle') +
+      (offAfterRestart ? ', excluded after restart' : '');
+    status.className = 'status ' +
+      (isMonitored ? 'monitoring' : isExcluded ? 'excluded' : isCharging ? 'charging' : 'idle');
+    status.title = isExcluded
+      ? (isStored ? 'Kept off the charger by a stored EXCLUDE: it stays off after a restart too'
+                  : 'Kept off the charger by EXCLUDE until the board restarts')
+      : offAfterRestart ? 'Stored as never-charge, but let back on the charger until the board restarts'
+      : '';
+
+    const exclBtn = el('excl-' + ch);
+    exclBtn.textContent = isExcluded ? 'Include…' : 'Exclude…';
+    exclBtn.disabled = !device.connected || excludeBusy;
 
     el('meas-' + ch).disabled = !device.connected || measuringBlocked;
 
@@ -1019,8 +1070,161 @@ async function refreshStatus() {
     const ch = parseInt(mon, 10);
     monitorChannel = ch >= 0 ? ch : null;
   }
+  await refreshExclude();
   renderChannelStates();
 }
+
+/* ---------------------------------------------------------------------
+ * EXCLUDE - keep a tag off the charger (see PROTOCOL.md)
+ *
+ * Two strengths. "Until restart" is EXCLUDE <mask>: it lasts until the board
+ * resets or loses power. "Always" is EXCLUDE <mask> SAVE: the board stores it
+ * in flash and keeps the tag off from then on, which is meant for a cell found
+ * bad on a sheet that stays on this charger. The stored one is easy to forget
+ * and silently leaves a good cell of the next sheet uncharged, so it asks for
+ * confirmation and stays visible in a banner for as long as it is set.
+ *
+ * Firmware before 0.3.0 answers EXCLUDE with ERR; the controls stay hidden then.
+ * ------------------------------------------------------------------- */
+
+let excludeSupported = null; /* null until asked */
+let excludeMask = 0;         /* in force now */
+let excludeStored = 0;       /* in flash, back at power-up */
+let excludeBusy = false;
+
+const hex3 = (m) => m.toString(16).toUpperCase().padStart(3, '0');
+const tagName = (ch) => `Tag ${reportedBeacon[ch] ?? ch + 1}`;
+const tagList = (mask) => {
+  const names = [];
+  for (let ch = 0; ch < NUM_CHANNELS; ch++) if (mask & (1 << ch)) names.push(reportedBeacon[ch] ?? ch + 1);
+  return (names.length === 1 ? 'tag ' : 'tags ') + names.join(', ');
+};
+
+function takeExcludeReply(fields) {
+  const get = (key) => fields.find((f) => f.startsWith(key + '='))?.slice(key.length + 1);
+  const ex = get('exclude');
+  const st = get('stored');
+  if (ex !== undefined) excludeMask = parseInt(ex, 16);
+  if (st !== undefined) excludeStored = parseInt(st, 16);
+}
+
+async function refreshExclude() {
+  try {
+    takeExcludeReply(await device.send('EXCLUDE'));
+    excludeSupported = true;
+  } catch (err) {
+    if (err.message.startsWith('ERR')) {
+      excludeSupported = false; /* older firmware */
+    } else {
+      logLine('err', 'Could not read the excluded tags: ' + err.message);
+    }
+    excludeMask = 0;
+    excludeStored = 0;
+  }
+  renderExclude();
+}
+
+function renderExclude() {
+  el('tags-table').classList.toggle('no-exclude', !(device.connected && excludeSupported));
+  const banner = el('excl-banner');
+  banner.hidden = !(device.connected && excludeSupported && excludeStored);
+  if (!banner.hidden) {
+    el('excl-banner-text').textContent =
+      `Stored on this board: ${tagList(excludeStored)} never charge, also after a restart or power cycle.`;
+  }
+  el('btn-excl-clear').disabled = excludeBusy;
+  if (!device.connected || !excludeSupported) hideConfirm();
+}
+
+/* Sets the stored mask first, if it changes, and then the one in force. The
+ * firmware's SAVE also applies the mask it stores, so when tags excluded only
+ * until restart are not part of it, they are back on the charger for the one
+ * round trip until the second command - a few milliseconds. */
+async function setExclude(want, wantStored) {
+  excludeBusy = true;
+  renderChannelStates();
+  renderExclude();
+  try {
+    if (wantStored !== excludeStored) takeExcludeReply(await device.send('EXCLUDE', [hex3(wantStored), 'SAVE']));
+    if (want !== excludeMask) takeExcludeReply(await device.send('EXCLUDE', [hex3(want)]));
+  } catch (err) {
+    logLine('err', 'EXCLUDE failed: ' + err.message);
+  } finally {
+    excludeBusy = false;
+    hideConfirm();
+    renderExclude();
+    renderChannelStates();
+  }
+}
+
+function hideConfirm() {
+  el('excl-confirm').hidden = true;
+  el('excl-confirm-buttons').replaceChildren();
+}
+
+/* An in-page question with one button per choice, plus Cancel. */
+function askConfirm(text, hint, choices) {
+  el('excl-confirm-text').textContent = text;
+  el('excl-confirm-hint').textContent = hint;
+  const buttons = choices.map(({ label, primary, run }) => {
+    const b = document.createElement('button');
+    b.className = 'small' + (primary ? ' primary' : '');
+    b.textContent = label;
+    b.addEventListener('click', run);
+    return b;
+  });
+  const cancel = document.createElement('button');
+  cancel.className = 'small';
+  cancel.textContent = 'Cancel';
+  cancel.addEventListener('click', hideConfirm);
+  el('excl-confirm-buttons').replaceChildren(...buttons, cancel);
+  el('excl-confirm').hidden = false;
+}
+
+/* Offers every other combination of "charging now" and "stored", for the tag's
+ * current one. */
+function askExclude(ch) {
+  const bit = 1 << ch;
+  const name = tagName(ch);
+  const set = (now, stored) => () => setExclude(
+    now ? excludeMask & ~bit : excludeMask | bit,
+    stored ? excludeStored | bit : excludeStored & ~bit);
+  const STORED_HINT = 'Stored means the board keeps it off from then on, also after a restart or ' +
+    'power cycle, until it is cleared here - for a cell found bad.';
+
+  if (excludeMask & bit) {
+    if (excludeStored & bit) {
+      askConfirm(`${name} is stored as never-charge.`,
+        '"Until restart" lets it charge now; the stored exclusion takes over again when the board restarts.',
+        [{ label: 'Charge until restart', primary: true, run: set(true, true) },
+         { label: 'Charge and remove from stored', run: set(true, false) },
+         { label: 'Keep excluded until restart, remove from stored', run: set(false, false) }]);
+    } else {
+      askConfirm(`${name} is excluded until the board restarts.`, STORED_HINT,
+        [{ label: 'Charge again', primary: true, run: set(true, false) },
+         { label: 'Never charge (store)', run: set(false, true) }]);
+    }
+  } else if (excludeStored & bit) {
+    askConfirm(`${name} is stored as never-charge, but charging until the board restarts.`,
+      '"Remove from stored" lets it keep charging after a restart too.',
+      [{ label: "Don't charge until restart", primary: true, run: set(false, true) },
+       { label: 'Remove from stored', run: set(true, false) }]);
+  } else {
+    askConfirm(`Keep ${name} off the charger?`,
+      '"Until restart" lasts until the board resets or loses power. ' + STORED_HINT,
+      [{ label: "Don't charge until restart", primary: true, run: set(false, false) },
+       { label: 'Never charge (stored)', run: set(false, true) }]);
+  }
+}
+
+el('btn-excl-clear').addEventListener('click', () => {
+  askConfirm(
+    `Clear the stored exclusion of ${tagList(excludeStored)}?`,
+    'Any of them excluded now go back on the charger. Tags excluded only until restart stay excluded.',
+    [{ label: 'Clear stored', primary: true,
+       run: () => setExclude(excludeMask & ~excludeStored, 0) }]
+  );
+});
 
 async function refreshProg() {
   try {
@@ -1167,6 +1371,7 @@ btnProg.addEventListener('click', async () => {
     setConnected(true);
     logLine('event', 'Reconnected');
     await refreshProg(); /* read it back rather than assume the switch took */
+    await refreshExclude();
   } else {
     setConnected(false);
     logLine(
@@ -1461,6 +1666,7 @@ btnFlash.addEventListener('click', async () => {
     if (reconnected) {
       setConnected(true);
       logLine('event', 'Reconnected');
+      await refreshStatus(); /* the board restarted: back to its defaults and stored settings */
       await refreshProg();
       await refreshVersion();
     } else {
@@ -1509,6 +1715,9 @@ function setConnected(connected) {
     lastSweepAt = null;
     readyAt = null;
     monitorChannel = null;
+    excludeMask = 0;
+    excludeStored = 0;
+    excludeSupported = null;
     pingResult.textContent = '';
     /* Kept across a PROG switch: the device doesn't reset, and the switch is
      * the one case where we already know what the state is about to be. */
@@ -1516,6 +1725,7 @@ function setConnected(connected) {
   }
   renderProg();
   renderFlash();
+  renderExclude();
   renderChannelStates();
 }
 
