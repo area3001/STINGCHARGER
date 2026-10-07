@@ -169,13 +169,27 @@ manifest, the option stays unavailable, and the local file picker works as befor
 To publish a release, from `firmware/`:
 
 ```
-git tag -a v0.1.0 -m "0.1.0"      # the release's version; see VERSION in PROTOCOL.md
+git tag -a v0.1.0                 # the release's version; see VERSION in PROTOCOL.md
 pio run -e release
 python3 webapp/make_manifest.py .pio/build/release/firmware.bin --out publish/
 ```
 
 Then upload `publish/firmware.json` and `publish/stingcharger-<version>.bin` next to
-`index.html`. Without a tag on the current sources, the same steps publish a development
+`index.html`.
+
+The tag's message becomes the summary at the top of the GitHub release, which the
+release workflow builds when the tag is pushed. So write it as release notes: a first
+line, a blank line, then what changed, for example
+
+```
+Keep bad cells off the charger
+
+- EXCLUDE [<mask>] [SAVE] keeps channels off the charger ...
+- Web panel: a Charger column ...
+```
+
+The workflow adds the file list and the image's SHA-256 below it and leaves the
+release as a draft. Without a tag on the current sources, the same steps publish a development
 build, `X.Y.(Z+1)-dev+<hash>`.
 
 `make_manifest.py` refuses two cases, because the published name would then claim a

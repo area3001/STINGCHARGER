@@ -6,6 +6,10 @@ name: PlatformIO CI
 # notes so it can be checked against the build tested on a board. The version
 # the firmware reports comes from the tag itself (firmware/version.py).
 #
+# The release notes start with the annotated tag's message - write the release
+# summary there when tagging (see firmware/webapp/README.md) - followed by the
+# file list and the SHA-256.
+#
 # The release stays a draft: publishing it is a deliberate step, after the
 # image has been confirmed on hardware.
 #
@@ -57,6 +61,31 @@ jobs:
           test "v$(python3 -c 'import json; print(json.load(open("publish/firmware.json"))["version"])')" = "${{ github.ref_name }}" \
             || { echo "firmware reports a different version than the tag ${{ github.ref_name }}"; exit 1; }
 
+      - name: Write the release notes
+        env:
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.manifest.outputs.version }}
+          SHA256: ${{ steps.manifest.outputs.sha256 }}
+        run: |
+          # actions/checkout can leave a pushed annotated tag as a lightweight
+          # one, which has no message; fetch the tag object itself.
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          {
+            if [ "$(git cat-file -t "refs/tags/$TAG")" = tag ]; then
+              git for-each-ref "refs/tags/$TAG" --format='%(contents:subject)'
+              body=$(git for-each-ref "refs/tags/$TAG" --format='%(contents:body)')
+              if [ -n "$body" ]; then printf '\n%s\n' "$body"; fi
+              echo
+            fi
+            echo "Firmware $VERSION."
+            echo
+            echo "- \`stingcharger-$VERSION.bin\`: flash with the web panel's \"Local file\" option, or with \`wchisp flash\`."
+            echo "- \`firmware.json\`: the manifest the web panel reads when the image is published next to it."
+            echo
+            echo "SHA-256 of the image: \`$SHA256\`"
+          } > release-notes.md
+          cat release-notes.md
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         env:
@@ -66,13 +95,7 @@ jobs:
           name: Release ${{ github.ref_name }}
           draft: true
           prerelease: false
-          body: |
-            Firmware ${{ steps.manifest.outputs.version }}.
-
-            - `stingcharger-${{ steps.manifest.outputs.version }}.bin`: flash with the web panel's "Local file" option, or with `wchisp flash`.
-            - `firmware.json`: the manifest the web panel reads when the image is published next to it.
-
-            SHA-256 of the image: `${{ steps.manifest.outputs.sha256 }}`
+          body_path: release-notes.md
           files: |
             firmware/publish/stingcharger-*.bin
             firmware/publish/firmware.json
