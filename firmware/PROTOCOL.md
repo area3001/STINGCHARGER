@@ -513,13 +513,10 @@ Checked on a board (7 Oct 2026) with three dead cells on channels 7-9, `EXCLUDE 
 - **A stored mask holds across a reset and a full power cycle** with SW3, and the
   excluded cells get no charge at start-up, because the mask is read before the charger
   is first connected. Start-up scans no longer move them.
-- **It holds across a re-flash with `wchisp`,** which erases only the pages the program
-  needs.
+- **It holds across a re-flash,** with `wchisp` and from the web panel's flasher: both
+  erase only the pages the program needs.
 - **Bad arguments are refused:** `400`, `zz` and an unknown word were rejected, and
   nothing changed.
-
-Not yet checked: a re-flash from the web panel, whose flasher may erase more than
-`wchisp` does.
 
 ### `AUTOSCAN [0|1]` - stop or restart the minute sweeps
 
