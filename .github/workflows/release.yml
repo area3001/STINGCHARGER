@@ -44,8 +44,8 @@ jobs:
       - name: Install PlatformIO
         run: |
           python -m pip install --upgrade pip
+          # The platform and SDK come from platformio.ini, where they are pinned.
           pip install platformio
-          pio pkg install -g -p https://github.com/Community-PIO-CH32V/platform-ch32v.git
 
       - name: Run PlatformIO Build
         working-directory: firmware

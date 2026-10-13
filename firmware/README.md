@@ -401,9 +401,10 @@ kind of artefact a shared net on this board has produced before.
 
 ## Building
 
-Use [platformio](https://platformio.org) to build this project. You should install the
-[ch32v platform package](https://github.com/Community-PIO-CH32V/platform-ch32v) as well. If
-you use the command line, build using:
+Use [platformio](https://platformio.org) to build this project. `platformio.ini` pins the
+[ch32v platform package](https://github.com/Community-PIO-CH32V/platform-ch32v) and its
+NoneOS SDK to the commits the releases were built with, and PlatformIO installs them on the
+first build. If you use the command line, build using:
 
 ```
 pio run

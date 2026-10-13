@@ -21,6 +21,12 @@
 #include <PIOC_SFR.h>
 #include <string.h>
 
+/* The PIOC's clock enable, bit 13 of RCC->AHBPCENR. WCH's SDK V1.9 named it
+ * RCC_AHBPeriph_IO2W; V2.2 dropped the name, though the bit is unchanged. */
+#ifndef RCC_AHBPeriph_IO2W
+#define RCC_AHBPeriph_IO2W ((uint32_t)0x00002000)
+#endif
+
 /* Generated from ch446q_pioc.asm by extra_script.py (see library.json and
  * README.md) into the build directory, which is added to the include path
  * for this reason - not checked into the repo. */
