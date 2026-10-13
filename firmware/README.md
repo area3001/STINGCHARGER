@@ -83,21 +83,29 @@ schematic itself marks two blocks as undecided (`DUMMY LOAD?` and
 * **Charge control logic.** `EN0`..`EN9` are only ever initialized low
   (disabled) at boot. What should drive them (which channels to charge,
   in what order, for how long) is not implemented.
-* **Dummy load.** `PA3`/`DUMMY.LOAD` (T1's gate) is **held on for as long as
-  any channel is charging**, and off otherwise - `Dummy_Load_Update()`, called
-  wherever the charge mask changes and re-asserted by `TIM3_IRQHandler()`.
+* **Dummy load.** `PA3`/`DUMMY.LOAD` (T1's gate) is **on while any channel is
+  charging and no computer is connected over USB**, and off otherwise -
+  `Dummy_Load_Wanted()` / `Dummy_Load_Update()`, called wherever the charge mask
+  changes and re-asserted by `TIM3_IRQHandler()`, which also notices a host
+  coming or going.
 
   Its job is to keep a USB power bank awake. Ten solid-state cells draw
   milliamps only briefly - they take most of their charge within minutes -
   after which the whole panel falls to microamps, far below the load at which a
   bank concludes nothing is connected. Banks switch off under negligible load
   by design, under the power-saving rules they are sold to, and one was
-  observed doing exactly that partway through charging a panel of empty tags.
+  observed doing exactly that partway through charging a panel of empty tags on
+  the vendor's stock charger.
 
-  That matters more than it sounds, because the panel then feeds the board
-  backwards through the charge rail - a charged panel connected with no USB
-  cable at all still lights the LEDs - so a stalled charger looks identical to
-  a working one while the cells drain.
+  On the stock charger that failure is also invisible: once the bank is off, a
+  charged panel feeds the charger backwards through its charge rail and keeps
+  its LEDs lit (it does so even with no USB cable connected at all), so a
+  stalled charger looks identical to a working one while the cells drain.
+
+  A computer that has configured the USB device does not switch itself off, so
+  the load (about 53 mA) stays off while one is connected. A wall charger and
+  the board's own 18650 look the same as a power bank from here - VBUS is not
+  wired to any pin - so on those the load still runs.
 
   It was previously toggled every `DUMMY_LOAD_TOGGLE_INTERVAL_S` seconds as a
   test pattern, which is off half the time; a bank only has to notice once.
